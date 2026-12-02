@@ -1,6 +1,93 @@
 @import "tailwindcss";
 @import "streamdown/styles.css";
 
+/*
+ * bugent WebUI 设计 token —— 移植自 deepseek-ai/chat-demo 的 theme.css
+ * （--dsw-* 变量体素 → tailwind v4 @theme），保留亮/暗双主题。
+ * 用法：<div className="bg-bg-base text-label-primary border-border-l2">
+ */
+@theme {
+  /* 控件尺度 */
+  --control-height-xl: 44px;
+  --control-height-l: 40px;
+  --control-height-m: 36px;
+  --control-height-s: 32px;
+  --control-height-xs: 28px;
+
+  --font-size-m: 14px;
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --font-family-code:
+    Menlo, Monaco, Consolas, "Cascadia Mono", "Ubuntu Mono", "DejaVu Sans Mono", "Liberation Mono",
+    "JetBrains Mono", "Fira Code", Cousine, "Roboto Mono", "Courier New", Courier, monospace;
+  --transition-duration: 0.2s;
+
+  /* 静态色板（主题不变量） */
+  --color-brand: rgb(57, 100, 254);
+  --color-brand-hover: rgb(86, 134, 254);
+  --color-brand-soft: rgb(237, 243, 254);
+  --color-brand-soft-hover: rgb(228, 237, 253);
+  --color-brand-accent: rgb(103, 158, 254);
+  --color-brand-active: rgb(183, 200, 254);
+  --color-green-100: rgb(230, 250, 237);
+  --color-green-400: rgb(78, 209, 126);
+  --color-green-500: rgb(34, 197, 94);
+  --color-amber-100: rgb(254, 245, 231);
+  --color-amber-400: rgb(247, 173, 49);
+  --color-amber-500: rgb(245, 158, 11);
+  --color-red-400: rgb(242, 90, 90);
+  --color-red-600: rgb(236, 19, 19);
+  --color-violet-400: rgb(167, 139, 250);
+  --color-violet-500: rgb(139, 92, 246);
+
+  /* 语义别名（亮主题默认值，暗主题由 body[data-theme="dark"] 覆盖） */
+  --color-bg-base: rgb(255, 255, 255);
+  --color-bg-layer-2: rgb(255, 255, 255);
+  --color-bg-layer-3: rgb(255, 255, 255);
+  --color-bg-skeleton: rgba(0, 0, 0, 0.04);
+  --color-sidebar: rgb(249, 250, 251);
+  --color-sidebar-hover: rgb(241, 243, 245);
+  --color-sidebar-active: rgb(228, 237, 253);
+  --color-border-l1: rgba(0, 0, 0, 0.04);
+  --color-border-l2: rgba(0, 0, 0, 0.1);
+  --color-border-l3: rgba(0, 0, 0, 0.12);
+  --color-label-primary: rgb(15, 17, 21);
+  --color-label-secondary: rgb(97, 102, 107);
+  --color-label-tertiary: rgb(129, 133, 140);
+  --color-label-dimmed: rgb(225, 229, 238);
+  --color-label-inverted: rgb(255, 255, 255);
+  --color-interactive-hover: rgba(38, 49, 72, 0.06);
+  --color-interactive-active: rgba(38, 49, 72, 0.1);
+  --color-bubble: rgb(237, 243, 254);
+  --color-md-code-bg: rgb(249, 250, 251);
+  --color-md-inline-code: rgb(235, 238, 242);
+  --color-toast-bg: rgb(53, 54, 56);
+  --color-tooltip-bg: rgb(44, 44, 46);
+}
+
+/* 暗主题：html 上挂 data-theme="dark"（App 里跟随系统/手动切换） */
+[data-theme="dark"] {
+  --color-bg-base: rgb(21, 21, 23);
+  --color-bg-layer-2: rgb(44, 44, 46);
+  --color-bg-layer-3: rgb(53, 54, 56);
+  --color-bg-skeleton: rgba(255, 255, 255, 0.08);
+  --color-sidebar: rgb(27, 27, 28);
+  --color-sidebar-hover: rgb(44, 44, 46);
+  --color-sidebar-active: rgb(40, 49, 66);
+  --color-border-l1: rgba(255, 255, 255, 0.06);
+  --color-border-l2: rgba(255, 255, 255, 0.1);
+  --color-border-l3: rgba(255, 255, 255, 0.14);
+  --color-label-primary: rgb(235, 238, 242);
+  --color-label-secondary: rgb(173, 178, 184);
+  --color-label-tertiary: rgb(129, 133, 140);
+  --color-label-dimmed: rgb(67, 69, 74);
+  --color-label-inverted: rgb(21, 21, 23);
+  --color-interactive-hover: rgba(235, 238, 242, 0.08);
+  --color-interactive-active: rgba(235, 238, 242, 0.14);
+  --color-bubble: rgb(40, 49, 66);
+  --color-md-code-bg: rgb(27, 27, 28);
+  --color-md-inline-code: rgb(44, 44, 46);
+}
+
 html,
 body,
 #root {
@@ -8,5 +95,36 @@ body,
 }
 
 body {
-  @apply bg-neutral-950 text-neutral-200 antialiased;
+  background: var(--color-bg-base);
+  color: var(--color-label-primary);
+  -webkit-font-smoothing: antialiased;
+  font-variant-ligatures: no-contextual;
+  transition: background-color 0.2s var(--ease-in-out);
+}
+
+/* streamdown 代码块对齐主题（否则暗色下刺眼白底） */
+.markdown-body pre {
+  background: var(--color-md-code-bg);
+  border: 1px solid var(--color-border-l1);
+}
+.markdown-body code {
+  background: var(--color-md-inline-code);
+}
+.markdown-body a {
+  color: var(--color-brand);
+}
+
+/* 细滚动条 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-l3) transparent;
+}
+
+/* 呼吸点动画（turn 进行中指示） */
+@keyframes dot-breathe {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1); }
+}
+.dot-breathe {
+  animation: dot-breathe 1.2s var(--ease-in-out) infinite;
 }
