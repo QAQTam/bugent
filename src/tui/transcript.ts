@@ -81,13 +81,13 @@ export type DisplayItem =
       /** 当前进度缓冲最后收到的输出流，用于实时语义着色。 */
       progressStream?: "stdout" | "stderr";
       /** 结构化展示信息；不进入模型上下文。 */
-      presentation?: ToolPresentation;
+      presentation?: ToolPresentation | undefined;
       /** 参数仍在流式到达，尚未进入真实工具执行。 */
       streaming?: boolean;
       /** apply_patch 参数增量解析出的实时 diff 统计。 */
-      patchProgress?: PatchProgress;
+      patchProgress?: PatchProgress | undefined;
       /** write_file / edit_file 参数增量解析出的实时路径与行数。 */
-      fileProgress?: FileArgsProgress;
+      fileProgress?: FileArgsProgress | undefined;
       /** 用户点击折叠行后展开全文（鼠标交互）。 */
       expanded: boolean;
       /** PERF-002：超出保留窗口后输出移出内存；点击卡片重新加载回放。 */
@@ -249,9 +249,9 @@ export class Transcript {
         if (!item.done || item.output.length === 0) continue; // 运行中的不动
         item.output = "";
         item.expanded = false;
-        delete item.presentation;
-        delete item.patchProgress;
-        delete item.fileProgress;
+        item.presentation = undefined;
+        item.patchProgress = undefined;
+        item.fileProgress = undefined;
         item.evicted = true;
       } else {
         continue;

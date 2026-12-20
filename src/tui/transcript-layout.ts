@@ -328,10 +328,13 @@ export class TranscriptLayout<T extends object> {
     for (let cursor = index + 1; cursor < this.#blocks.length; cursor += 1) {
       const block = this.#blocks[cursor]!;
       this.#blocks[cursor] = {
-        ...block,
+        item: block.item,
         start: block.start + delta,
         end: block.end + delta,
         contentEnd: block.contentEnd + delta,
+        lines: block.lines,
+        header: block.header,
+        ...(block.callId !== undefined ? { callId: block.callId } : {}),
       };
     }
   }

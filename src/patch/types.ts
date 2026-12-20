@@ -14,7 +14,7 @@ export const ENVIRONMENT_ID_MARKER = "*** Environment ID:";
 export type ApplyPatchFileUpdateMode = "normalize-lf" | "preserve-line-endings";
 
 export interface UpdateFileChunk {
-  changeContext?: string;
+  changeContext?: string | undefined;
   oldLines: string[];
   newLines: string[];
   contextLineIndices: Array<readonly [number, number]>;
@@ -74,8 +74,12 @@ export function cloneChunk(chunk: UpdateFileChunk): UpdateFileChunk {
 }
 
 export function cloneHunk(hunk: Hunk): Hunk {
-  if (hunk.type === "add") return { ...hunk };
-  if (hunk.type === "delete") return { ...hunk };
+  if (hunk.type === "add") {
+    return { type: "add", path: hunk.path, contents: hunk.contents };
+  }
+  if (hunk.type === "delete") {
+    return { type: "delete", path: hunk.path };
+  }
   return {
     type: "update",
     path: hunk.path,

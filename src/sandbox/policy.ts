@@ -14,7 +14,6 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { sanitizeEnv, type SanitizedEnv } from "./env.ts";
-import { isStandaloneBugent } from "../runtime/standalone.ts";
 
 export type SandboxNetworkMode = "none" | "allowlist" | "all";
 
@@ -399,33 +398,4 @@ export function compileMcpSandbox(input: McpSandboxPolicyInput): CompiledMcpSand
     strippedEnv: sanitized.stripped,
     stateDir: state.stateDir,
   };
-}
-
-/** Resolve the native provider shared library for the current checkout/package. */
-export function nativeSandboxLibraryPath(): string | undefined {
-  const override = process.env.BUGENT_SANDBOX_LIBRARY;
-  if (override !== undefined && override.length > 0) return override;
-  if (isStandaloneBugent()) return undefined;
-  const repoRoot = resolve(import.meta.dir, "..", "..");
-  const candidates = [
-    join(repoRoot, "native", "sandbox", "build", "libbugent-sandbox.so"),
-    join(repoRoot, "native", "sandbox", "libbugent-sandbox.so"),
-    join(repoRoot, "runtime", "bun", "lib", "libbugent-sandbox.so"),
-  ];
-  return candidates.find((path) => existsSync(path));
-}
-
-export function assertNativeSandboxLibrary(): string {
-  if (process.platform !== "linux") {
-    fail(`原生 provider 当前只支持 Linux，当前平台是 ${process.platform}`);
-  }
-  const path = nativeSandboxLibraryPath();
-  if (path === undefined) {
-    fail(
-      isStandaloneBugent()
-        ? "standalone runtime 尚未释放 libbugent-sandbox.so；请通过 bugent CLI 启动"
-        : "找不到 libbugent-sandbox.so；运行 `bun run build:sandbox` 或设置 BUGENT_SANDBOX_LIBRARY",
-    );
-  }
-  return path;
 }

@@ -35,8 +35,8 @@ export class Terminal {
     // 注意用 `||` 而不是 `??`：部分 PTY/终端会返回 0 而不是 undefined，
     // 0 会让屏幕被压成 1x1，必须兜底。
     return {
-      width: process.stdout.columns || 80,
-      height: process.stdout.rows || 24,
+      width: Number(process.stdout.columns) || 80,
+      height: Number(process.stdout.rows) || 24,
     };
   }
 

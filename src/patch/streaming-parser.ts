@@ -31,6 +31,7 @@ interface StreamingParserState {
 
 function emptyChunk(): UpdateFileChunk {
   return {
+    changeContext: undefined,
     oldLines: [],
     newLines: [],
     contextLineIndices: [],
@@ -250,10 +251,9 @@ export class StreamingPatchParser {
       }
 
       if (updateLine.startsWith(CHANGE_CONTEXT_MARKER)) {
-        hunk.chunks.push({
-          ...emptyChunk(),
-          changeContext: updateLine.slice(CHANGE_CONTEXT_MARKER.length),
-        });
+        const chunk = emptyChunk();
+        chunk.changeContext = updateLine.slice(CHANGE_CONTEXT_MARKER.length);
+        hunk.chunks.push(chunk);
         return;
       }
 

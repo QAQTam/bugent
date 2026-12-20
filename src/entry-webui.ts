@@ -18,7 +18,6 @@
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath, sep } from "node:path";
-import type { ProjectConfigConfirm } from "./config/load.ts";
 import { loadConfig } from "./config/load.ts";
 import { loadSystemPrompt } from "./config/system-prompt.ts";
 import { ProviderRegistry, parseModelRef, type PersistedProviderConfig } from "./provider/registry.ts";
@@ -110,17 +109,6 @@ function buildRegistry(options: BridgeOptions, config: BugentConfig): {
   };
 }
 
-/** 项目级 bugent.config.ts 的执行确认门：bridge 无终端交互，非 --yes 一律拒绝。 */
-function bridgeProjectConfigGate(yes: boolean): ProjectConfigConfirm {
-  return async ({ path }) => {
-    if (yes) return true;
-    process.stderr.write(
-      `发现项目级配置 ${path} —— bridge 非交互，默认拒绝执行；确认信任请加 --yes。\n`,
-    );
-    return false;
-  };
-}
-
 async function writeTokenFile(port: number, token: string): Promise<string> {
   const dir = join(homedir(), ".bugent", "webui");
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -135,7 +123,6 @@ async function main(): Promise<void> {
 
   const loaded = await loadConfig({
     cwd: options.cwd,
-    confirmProjectConfig: bridgeProjectConfigGate(options.yes),
   });
   const config = loaded.config;
   const { registry, providerId, model } = buildRegistry(options, config);

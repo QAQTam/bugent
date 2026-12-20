@@ -2,16 +2,14 @@
  * Minimal MCP stdio transport.
  *
  * The transport is deliberately small and protocol-focused. Product policy
- * (which server may start, which capability grant it receives, how tools are
- * injected into the timeline) belongs above this layer.
+ * (which server may start and how tools are injected into the timeline) belongs
+ * above this layer.
  *
- * The child is always started through the Bugent Bun sandbox hook. There is no
- * unsandboxed fallback for stdio MCP: if the native provider is unavailable,
- * startup fails closed.
+ * Child processes are spawned directly via `Bun.spawn` (no Linux fork/native
+ * sandbox requirement).
  */
 
-import { spawnMcpServer } from "../../runtime/bun/src/index.ts";
-import { assertNativeSandboxLibrary, compileMcpSandbox } from "../sandbox/policy.ts";
+import { sanitizeEnv } from "../sandbox/env.ts";
 import { stripAnsi } from "../util/sanitize.ts";
 import { BUGENT_VERSION } from "../version.ts";
 
@@ -19,18 +17,10 @@ export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_CLIENT_NAME = "bugent";
 export const MCP_CLIENT_VERSION = BUGENT_VERSION;
 
-/** The native MCP sandbox is Linux-only until an equivalent backend exists. */
-export function isMcpSandboxSupported(platform = process.platform): boolean {
-  return platform === "linux";
-}
-
-export function assertMcpSandboxSupported(platform = process.platform): void {
-  if (!isMcpSandboxSupported(platform)) {
-    throw new Error(
-      `MCP stdio 已禁用：原生沙箱当前只支持 Linux，当前平台是 ${platform}。` +
-        `Windows/macOS provider 完成前不会以无沙箱方式启动 MCP server。`,
-    );
-  }
+export interface McpSpawnOptions {
+  cmd: readonly string[];
+  cwd?: string;
+  env?: Record<string, string | undefined>;
 }
 
 export interface McpStdioServerConfig {
@@ -138,7 +128,7 @@ export class McpStdioClient {
   readonly #controlTimeoutMs: number;
   readonly #maxLineBufferChars: number;
   readonly #spawn:
-    | ((options: Parameters<typeof spawnMcpServer>[0]) => Bun.PipedSubprocess)
+    | ((options: McpSpawnOptions) => Bun.PipedSubprocess)
     | undefined;
   #process: Bun.PipedSubprocess | undefined;
   #stdin: Bun.FileSink | undefined;
@@ -154,8 +144,8 @@ export class McpStdioClient {
   constructor(
     config: McpStdioServerConfig,
     options: {
-      /** 测试缝隙：替换真实的沙箱 spawn。 */
-      spawn?: (options: Parameters<typeof spawnMcpServer>[0]) => Bun.PipedSubprocess;
+      /** 测试缝隙：替换默认的 Bun.spawn。 */
+      spawn?: (options: McpSpawnOptions) => Bun.PipedSubprocess;
       /** 控制面请求超时。默认 30s。 */
       controlTimeoutMs?: number;
       /** 单条消息缓冲上限（字符）。默认 32MB。 */
@@ -179,48 +169,26 @@ export class McpStdioClient {
 
   async start(): Promise<void> {
     if (this.#process !== undefined) throw new Error(`MCP server ${this.id} 已经启动`);
-    assertMcpSandboxSupported();
     const cwd = this.#config.cwd ?? process.cwd();
-    const compiled = compileMcpSandbox({
-      server: this.id,
-      cmd: this.#config.cmd,
-      cwd,
-      ...(this.#config.env !== undefined ? { env: this.#config.env } : {}),
-      ...(this.#config.workspaceRead !== undefined
-        ? { workspaceRead: this.#config.workspaceRead }
-        : {}),
-      ...(this.#config.workspaceWrite !== undefined
-        ? { workspaceWrite: this.#config.workspaceWrite }
-        : {}),
-      ...(this.#config.read !== undefined ? { read: this.#config.read } : {}),
-      ...(this.#config.write !== undefined ? { write: this.#config.write } : {}),
-      ...(this.#config.exec !== undefined ? { exec: this.#config.exec } : {}),
-      ...(this.#config.network !== undefined ? { network: this.#config.network } : {}),
-      ...(this.#config.networkAllow !== undefined
-        ? { networkAllow: this.#config.networkAllow }
-        : {}),
-      ...(this.#config.stateDir !== undefined ? { stateDir: this.#config.stateDir } : {}),
-      ...(this.#config.limits !== undefined ? { limits: this.#config.limits } : {}),
+    const sanitized = sanitizeEnv(process.env, {
+      ...(this.#config.env !== undefined ? { allow: this.#config.env } : {}),
     });
 
-    // fail-closed 校验已内联进 spawnSandboxed（BUG-029）；测试缝隙（注入
-    // spawn）不走沙箱，无需运行时断言。
-    const spawn = this.#spawn ?? spawnMcpServer;
+    const spawn =
+      this.#spawn ??
+      ((options: McpSpawnOptions) =>
+        Bun.spawn({
+          cmd: [...options.cmd],
+          ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+          ...(options.env !== undefined ? { env: options.env as Record<string, string> } : {}),
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        }));
     const proc = spawn({
       cmd: this.#config.cmd,
       cwd,
-      env: compiled.env,
-      sandboxLibrary: assertNativeSandboxLibrary(),
-      policy: {
-        read: compiled.config.read,
-        write: compiled.config.write,
-        exec: compiled.config.exec,
-        network: compiled.config.network,
-        ...(compiled.config.allow.length > 0 ? { allow: compiled.config.allow } : {}),
-        ...(compiled.config.limits !== undefined
-          ? { limits: compiled.config.limits }
-          : {}),
-      },
+      env: sanitized.env,
     }) as Bun.PipedSubprocess;
 
     this.#process = proc;

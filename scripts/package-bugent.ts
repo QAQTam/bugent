@@ -1,19 +1,12 @@
 #!/usr/bin/env bun
 /**
- * Build the standalone Bugent executable.
- *
- * Linux 上产物内嵌 system prompt 与原生沙箱 provider（运行时释放到
- * `~/.bugent/runtime/<version>/lib`，因为 dlopen 读不了 Bun 的 `/$bunfs` 虚拟文件系统）。
- *
- * Windows/macOS 上原生 provider 不存在，于是整体关掉依赖它的能力（MCP、
- * 内核级沙箱）—— 具体关哪些由 `package-platform.ts` 决定，这里只按计划执行。
+ * Build the standalone Bugent executable with embedded system prompt.
  */
 
 import { chmod, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { assertBugentBunRuntime } from "../runtime/bun/src/index.ts";
-import { packagePlan, SANDBOX_LIBRARY_NAME } from "./package-platform.ts";
+import { packagePlan } from "./package-platform.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const packageJson = (await Bun.file(join(repoRoot, "package.json")).json()) as {
@@ -66,84 +59,16 @@ async function sha256(path: string): Promise<string> {
     .digest("hex");
 }
 
-function writeFakeMcpServer(path: string): Promise<void> {
-  return writeFile(
-    path,
-    `
-let buffer = "";
-const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
-for await (const chunk of Bun.stdin.stream()) {
-  buffer += new TextDecoder().decode(chunk);
-  for (;;) {
-    const index = buffer.indexOf("\\n");
-    if (index < 0) break;
-    const line = buffer.slice(0, index).trim();
-    buffer = buffer.slice(index + 1);
-    if (line.length === 0) continue;
-    const message = JSON.parse(line);
-    if (message.method === "initialize") {
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: {},
-          serverInfo: { name: "package-probe", version: "1" },
-        },
-      });
-    } else if (message.method === "tools/list") {
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: {
-          tools: [{
-            name: "echo",
-            description: "Package verification probe.",
-            inputSchema: { type: "object", properties: {} },
-          }],
-        },
-      });
-    } else if (message.method === "tools/call") {
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: { content: [{ type: "text", text: "probe-ok" }] },
-      });
-    }
-  }
-}
-`,
-    "utf8",
-  );
-}
-
 async function verifyPackage(): Promise<{
   versionOutput: string;
   mockOutput: string;
-  sandboxLibraryExtracted: boolean;
 }> {
   const verifyRoot = join(staging, "verify");
   const verifyHome = join(verifyRoot, "home");
   const workspace = join(verifyRoot, "workspace");
   const configDir = join(verifyHome, ".bugent");
-  const fakeServer = join(workspace, "fake-mcp.ts");
   await mkdir(configDir, { recursive: true });
   await mkdir(workspace, { recursive: true });
-  // MCP 探针只在带原生 provider 的平台上跑：其他平台 MCP 是被门控关闭的，
-  // 配了也只会拿到"已关闭 + 原因"，验不出打包有没有问题。
-  const mcpSection = plan.verify.mcpSandboxProbe
-    ? `
-[[mcp.servers]]
-id = "package-probe"
-cmd = [${JSON.stringify(process.execPath)}, ${JSON.stringify(fakeServer)}]
-cwd = ${JSON.stringify(workspace)}
-workspace_read = true
-workspace_write = false
-network = "none"
-env = []
-`
-    : "";
-  if (plan.verify.mcpSandboxProbe) await writeFakeMcpServer(fakeServer);
   await writeFile(
     join(configDir, "config.toml"),
     `model = "echo"
@@ -151,7 +76,7 @@ env = []
 [[providers]]
 id = "mock"
 endpoint = "mock"
-${mcpSection}`,
+`,
     "utf8",
   );
 
@@ -177,34 +102,10 @@ ${mcpSection}`,
   if (!mockOutput.includes("package probe")) {
     throw new Error(`mock 冒烟输出异常：${JSON.stringify(mockOutput)}`);
   }
-  if (!plan.verify.sandboxLibraryExtracted) {
-    return { versionOutput, mockOutput, sandboxLibraryExtracted: false };
-  }
-
-  const extractedLibrary = join(
-    verifyHome,
-    ".bugent",
-    "runtime",
-    version,
-    "lib",
-    SANDBOX_LIBRARY_NAME,
-  );
-  if (!existsSync(extractedLibrary)) {
-    throw new Error(`standalone runtime 未释放 native provider：${extractedLibrary}`);
-  }
-  return { versionOutput, mockOutput, sandboxLibraryExtracted: true };
+  return { versionOutput, mockOutput };
 }
 
-// 需要原生 provider 的平台才要求构建宿主是 Bugent Bun fork；其他平台用当前
-// Bun 编就行（fork 的唯一增量就是 provider 钩子，见 runtime/bun/README.md）。
-if (plan.requiresForkRuntime && !existsSync(join(repoRoot, "runtime", "bun", "bin", "bugent-bun"))) {
-  throw new Error("缺少项目 Bun runtime；先运行 `bun run runtime:install`");
-}
-const buildRuntime = plan.requiresForkRuntime ? assertBugentBunRuntime() : process.execPath;
-
-if (plan.nativeSandbox) {
-  run([process.execPath, "run", join(repoRoot, "scripts", "build-sandbox.ts")]);
-}
+const buildRuntime = process.execPath;
 
 await rm(staging, { recursive: true, force: true });
 await mkdir(packageRoot, { recursive: true });
@@ -216,12 +117,17 @@ for (const asset of assetPaths) {
 
 // 交给 Bun 决定要不要补 `.exe`：Windows 上它自己会加，写死 `bugent.exe` 可能
 // 变成 `bugent.exe.exe`。编完再按实际落盘的名字归一。
+//
+// `--aot` 或 `BUGENT_AOT=1` 启用 Bun 1.5+ AOT 机器码编译（需要目标平台本地构建）。
+// 项目配置已收敛为纯 TOML，不再需要 `--aot-allow-code-from-disk`。
+const useAot = process.argv.includes("--aot") || process.env.BUGENT_AOT === "1";
 const compileTarget = join(packageRoot, "bugent");
 run([
   process.execPath,
   "build",
   join(repoRoot, "src", "index.ts"),
   "--compile",
+  ...(useAot ? ["--aot"] : []),
   `--compile-executable-path=${process.execPath}`,
   "--minify",
   `--outfile=${compileTarget}`,
@@ -237,12 +143,7 @@ const binarySha256 = await sha256(binaryPath);
 await writeFile(join(packageRoot, "VERSION"), `${version}\n`, "utf8");
 await writeFile(
   join(packageRoot, "README.txt"),
-  `bugent ${version}\n\n` +
-    `${plan.runtimeNote}\n` +
-    `Run: ./${plan.binaryName} --help\n` +
-    (plan.disabled.length > 0
-      ? `\nDisabled on this platform:\n${plan.disabled.map((item) => `- ${item}`).join("\n")}\n`
-      : ""),
+  `bugent ${version}\n\n` + `${plan.runtimeNote}\n` + `Run: ./${plan.binaryName} --help\n`,
   "utf8",
 );
 await writeFile(
@@ -255,18 +156,13 @@ await writeFile(
       arch,
       executable: plan.binaryName,
       sha256: binarySha256,
-      capabilities: {
-        nativeSandbox: plan.nativeSandbox,
-        mcpSandbox: plan.verify.mcpSandboxProbe,
-      },
-      disabled: plan.disabled,
+      aot: useAot,
       buildRuntime: {
         executable: buildRuntime,
         version: run([buildRuntime, "--version"]).stdout.trim(),
       },
       embedded: {
         systemPrompt: basename(assetPaths[0]!),
-        ...(plan.nativeSandbox ? { sandboxLibrary: SANDBOX_LIBRARY_NAME } : {}),
       },
     },
     null,

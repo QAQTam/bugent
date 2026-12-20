@@ -224,12 +224,23 @@ function replaceSection(markdown: string, title: string, content: string): strin
 }
 
 function narrativeFrom(markdown: string | undefined): Record<HandoffNarrativeSection, string> {
-  const result = { ...EMPTY_NARRATIVE };
-  if (markdown === undefined) return result;
-  for (const section of Object.keys(SECTION_TITLES) as HandoffNarrativeSection[]) {
-    result[section] = extractSection(markdown, SECTION_TITLES[section]) ?? EMPTY_NARRATIVE[section];
+  if (markdown === undefined) {
+    return {
+      work_log: EMPTY_NARRATIVE.work_log,
+      decisions: EMPTY_NARRATIVE.decisions,
+      risks: EMPTY_NARRATIVE.risks,
+      open_questions: EMPTY_NARRATIVE.open_questions,
+      file_map: EMPTY_NARRATIVE.file_map,
+    };
   }
-  return result;
+  return {
+    work_log: extractSection(markdown, SECTION_TITLES.work_log) ?? EMPTY_NARRATIVE.work_log,
+    decisions: extractSection(markdown, SECTION_TITLES.decisions) ?? EMPTY_NARRATIVE.decisions,
+    risks: extractSection(markdown, SECTION_TITLES.risks) ?? EMPTY_NARRATIVE.risks,
+    open_questions:
+      extractSection(markdown, SECTION_TITLES.open_questions) ?? EMPTY_NARRATIVE.open_questions,
+    file_map: extractSection(markdown, SECTION_TITLES.file_map) ?? EMPTY_NARRATIVE.file_map,
+  };
 }
 
 function applyNarrativePatch(

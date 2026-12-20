@@ -30,11 +30,8 @@ import { messageText } from "../types.ts";
 import { stripAnsi } from "../../util/sanitize.ts";
 import type { ReasoningReplay } from "./openai-chat.ts";
 import {
-  ensureLoopbackNoProxy,
-  isLoopbackHost,
+  createProviderFetchSession,
   readLines,
-  resolveTlsConfig,
-  type FetchInit,
   type ProviderProxy,
   type ProviderTlsConfig,
 } from "./http.ts";
@@ -318,15 +315,7 @@ export function createOpenAIResponsesClient(
 ): ModelClient {
   const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const url = `${baseUrl}/responses`;
-  const target = new URL(url);
-  const loopback = isLoopbackHost(target.hostname);
-  const tls = resolveTlsConfig(options.tls);
-
-  // 与 openai-chat / anthropic-messages 相同的策略：没显式指定代理（或显式
-  // 直连）时，帮本地 endpoint 绕过环境代理；用户明确给了代理地址就尊重用户。
-  if (loopback && (options.proxy === undefined || options.proxy === false)) {
-    ensureLoopbackNoProxy();
-  }
+  const session = createProviderFetchSession(url, options);
 
   return {
     id: `openai-responses/${model}`,
@@ -351,15 +340,12 @@ export function createOpenAIResponsesClient(
         ...(options.headers ?? {}),
       };
 
-      const init: FetchInit = {
+      const res = await session.fetch(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
         ...(req.signal !== undefined ? { signal: req.signal } : {}),
-        ...(options.proxy !== undefined ? { proxy: options.proxy } : {}),
-        ...(tls !== undefined ? { tls } : {}),
-      };
-      const res = await fetch(url, init);
+      });
 
       if (!res.ok || res.body === null) {
         const detail = await res.text().catch(() => "");

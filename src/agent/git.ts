@@ -116,7 +116,10 @@ function gitEnv(options: Readonly<Record<string, string>> | undefined): Record<s
     if (GIT_ENV_ALLOW.some((pattern) => pattern.test(key))) env[key] = value;
   }
   // 调用方显式传入的变量（如 GIT_OPTIONAL_LOCKS）优先于白名单继承。
-  return { ...env, ...(options ?? {}) };
+  if (options !== undefined) {
+    for (const [key, value] of Object.entries(options)) env[key] = value;
+  }
+  return env;
 }
 
 export async function runGit(

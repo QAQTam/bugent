@@ -40,7 +40,7 @@ function mockScript(): MockTurn[] {
   // 流式模拟：把回复切成小块并逐块延迟吐字，让 TUI 的增量渲染可被观测。
   // 只在测试里用 env 打开，默认保持"一次性吐完"的原行为。
   const chunkChars = positiveIntEnv("BUGENT_MOCK_CHUNK_CHARS");
-  const reasoningText = Bun.env.BUGENT_MOCK_REASONING ?? "";
+  const reasoningText = String(Bun.env.BUGENT_MOCK_REASONING ?? "");
 
   const echo: MockTurn = (req) => {
     const last = [...req.messages].reverse().find((message) => message.role === "user");

@@ -1,9 +1,9 @@
 /**
  * provider adapter 公共网络底座。
  *
- * 这里只放"跟 wire format 无关"的通用能力：SSE 行解析、代理 / TLS 请求扩展、
- * 回环直连处理。各家 wire 格式的知识（消息怎么编码、流式事件怎么归一化）属于
- * 各 adapter 文件，不要往这里挪。
+ * 这里只放"跟 wire format 无关"的通用能力：SSE 行解析、代理 / TLS 请求会话
+ *（基于 Bun 1.5 `Bun.FetchSession`）。各家 wire 格式的知识（消息怎么编码、
+ * 流式事件怎么归一化）属于各 adapter 文件，不要往这里挪。
  */
 
 import { readFileSync } from "node:fs";
@@ -25,35 +25,9 @@ export interface ProviderTlsConfig {
   keyFile?: string;
 }
 
-/**
- * Bun.fetch 支持 `proxy` / `tls` 扩展，但当前安装的 @types/bun 1.4.2
- * 还没把 `proxy: false` 写进 RequestInit；用交叉类型保留类型检查。
- */
-export type FetchInit = RequestInit & {
-  proxy?: ProviderProxy;
-  tls?: ProviderTlsConfig;
-};
-
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
-}
-
-/**
- * Bun 1.4.2 实测：即使 fetch 传了 `proxy: false`，HTTP_PROXY 仍可能生效；
- * `NO_PROXY` 才是可靠的绕过方式。对本地 endpoint 自动补齐回环地址，
- * 避免开发机上的全局代理把 127.0.0.1:8787 也劫走。
- */
-export function ensureLoopbackNoProxy(): void {
-  const current = process.env.NO_PROXY ?? process.env.no_proxy ?? "";
-  const entries = current
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-  for (const host of ["127.0.0.1", "localhost", "::1"]) {
-    if (!entries.includes(host)) entries.push(host);
-  }
-  process.env.NO_PROXY = entries.join(",");
 }
 
 /**
@@ -69,6 +43,30 @@ export function resolveTlsConfig(tls: ProviderTlsConfig | undefined): ProviderTl
     ...(certFile !== undefined ? { cert: readFileSync(certFile, "utf8") } : {}),
     ...(keyFile !== undefined ? { key: readFileSync(keyFile, "utf8") } : {}),
   };
+}
+
+/**
+ * 为单个 provider client 创建隔离的 `Bun.FetchSession`。
+ *
+ * - 没显式指定代理（或显式 `false`）且目标为回环地址时，传 `proxy: false`，
+ *   不再污染全局 `process.env.NO_PROXY`。
+ * - 用户明确给了代理 URL 或 TLS 配置时，作用域严格限定在当前 client。
+ */
+export function createProviderFetchSession(
+  url: string,
+  options: { proxy?: ProviderProxy; tls?: ProviderTlsConfig },
+): Bun.FetchSession {
+  const loopback = isLoopbackHost(new URL(url).hostname);
+  const proxy =
+    loopback && (options.proxy === undefined || options.proxy === false)
+      ? false
+      : options.proxy;
+  const tls = resolveTlsConfig(options.tls);
+
+  return new Bun.FetchSession({
+    ...(proxy !== undefined ? { proxy } : {}),
+    ...(tls !== undefined ? { tls } : {}),
+  });
 }
 
 /** 把 SSE body 切成一行一行的字符串（跨 chunk 缓冲，处理 \r\n）。 */

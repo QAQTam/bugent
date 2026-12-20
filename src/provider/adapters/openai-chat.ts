@@ -16,11 +16,8 @@ import type {
 import { messageText } from "../types.ts";
 import { stripAnsi } from "../../util/sanitize.ts";
 import {
-  ensureLoopbackNoProxy,
-  isLoopbackHost,
+  createProviderFetchSession,
   readLines,
-  resolveTlsConfig,
-  type FetchInit,
   type ProviderProxy,
   type ProviderTlsConfig,
 } from "./http.ts";
@@ -48,11 +45,6 @@ export interface OpenAIChatOptions {
   /** TLS 配置；只暴露字符串/布尔值，便于 TOML 表达。 */
   tls?: ProviderTlsConfig;
 }
-
-/**
- * Bun.fetch 支持 `proxy` / `tls` 扩展，但当前安装的 @types/bun 1.4.2
- * 还没把 `proxy: false` 写进 RequestInit；用交叉类型保留类型检查。
- */
 
 /* ------------------------------------------------------------------ */
 /* 归一化 -> wire                                                      */
@@ -276,15 +268,7 @@ export function mapStreamEvent(
 export function createOpenAIChatClient(model: string, options: OpenAIChatOptions = {}): ModelClient {
   const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const url = `${baseUrl}/chat/completions`;
-  const target = new URL(url);
-  const loopback = isLoopbackHost(target.hostname);
-  const tls = resolveTlsConfig(options.tls);
-
-  // 只有“没显式指定代理”或“显式要求直连”时，才帮本地 endpoint 绕过
-  // 环境代理；用户明确给了代理地址就尊重用户。
-  if (loopback && (options.proxy === undefined || options.proxy === false)) {
-    ensureLoopbackNoProxy();
-  }
+  const session = createProviderFetchSession(url, options);
 
   return {
     id: `openai-chat/${model}`,
@@ -306,15 +290,12 @@ export function createOpenAIChatClient(model: string, options: OpenAIChatOptions
       };
       if (options.apiKey !== undefined) headers.authorization = `Bearer ${options.apiKey}`;
 
-      const init: FetchInit = {
+      const res = await session.fetch(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
         ...(req.signal !== undefined ? { signal: req.signal } : {}),
-        ...(options.proxy !== undefined ? { proxy: options.proxy } : {}),
-        ...(tls !== undefined ? { tls } : {}),
-      };
-      const res = await fetch(url, init);
+      });
 
       if (!res.ok || res.body === null) {
         const detail = await res.text().catch(() => "");

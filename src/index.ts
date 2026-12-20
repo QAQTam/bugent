@@ -12,7 +12,6 @@
 
 import { createInterface } from "node:readline/promises";
 import { combineHooks, runUserTurn, type LoopHooks, type TurnResult } from "./core/loop.ts";
-import type { ProjectConfigConfirm } from "./config/load.ts";
 import { ProviderRegistry, parseModelRef, type PersistedProviderConfig } from "./provider/registry.ts";
 import { createDefaultTools } from "./tools/builtin.ts";
 import { loadConfig } from "./config/load.ts";
@@ -280,34 +279,6 @@ function createHooks(
 
 /* ------------------------------ 会话持久化 ------------------------------ */
 
-/**
- * 项目级 bugent.config.ts 的执行确认门（BUG-014）。
- *
- * 项目配置是任意代码 —— 首次（或内容变化后）执行前在终端展示路径与哈希，
- * 用户 y 确认后写入 `~/.bugent/trusted-project-configs.json`，之后同哈希免
- * 提示。`--yes` 语义为跳过所有权限确认，直接放行。非交互终端（无 TTY）无法
- * 展示确认，fail closed 拒绝执行 —— 想无人值守跑就用 --yes。
- */
-function makeProjectConfigGate(yes: boolean): ProjectConfigConfirm {
-  return async ({ path, hash }) => {
-    if (yes) return true;
-    if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return false;
-    process.stdout.write(
-      `\n⚠️  发现当前仓库的项目级配置 bugent.config.ts —— import 时会以你的用户身份执行任意代码：\n` +
-        `   路径: ${path}\n` +
-        `   SHA256: ${hash}\n` +
-        `   （确认结果记入 ~/.bugent/trusted-project-configs.json，同内容下次不再询问）\n`,
-    );
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    try {
-      const answer = (await rl.question("   信任并执行它吗？(y/N): ")).trim().toLowerCase();
-      return answer === "y" || answer === "yes";
-    } finally {
-      rl.close();
-    }
-  };
-}
-
 function listSessions(store: SessionStore | undefined): void {
   if (store === undefined) {
     process.stdout.write("未启用持久化（--no-persist），没有已保存的会话。\n");
@@ -344,7 +315,6 @@ async function main(): Promise<void> {
   // 重复调用会产生"到底建了几次"的困惑
   const loaded = await loadConfig({
     cwd: options.cwd,
-    confirmProjectConfig: makeProjectConfigGate(options.yes),
   });
   const config = loaded.config;
 
@@ -734,7 +704,7 @@ async function main(): Promise<void> {
           `会话：\`${sessionId}\`${store === undefined ? "（未持久化）" : ""}`,
           `档位：**${tools.mode}** · ${tools.sandbox.note}`,
           ...(startedMcp.manager !== undefined
-            ? [`MCP：**${initialMcpTools.length}** 个工具 · Linux 原生沙箱`]
+            ? [`MCP：**${initialMcpTools.length}** 个工具`]
             : startedMcp.disabledReason !== undefined
               ? [`MCP：${startedMcp.disabledReason}`]
               : []),

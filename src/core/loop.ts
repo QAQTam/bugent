@@ -417,7 +417,9 @@ export async function runTurn(
       }
 
       // 并发执行：结果可以乱序完成，但 appendReady 只按 call 顺序 flush。
-      const results = new Array<{ call: ToolCall; result: ToolExecution } | undefined>(calls.length);
+      const results = new Array<{ call: ToolCall; result: ToolExecution } | undefined>(
+        Number(calls.length),
+      );
       let nextToAppend = 0;
       const appendReady = (): void => {
         while (nextToAppend < calls.length) {

@@ -360,7 +360,8 @@ export class HitRegionModel {
    */
   collectHitProbes(): HitProbe[] {
     const probes: HitProbe[] = [];
-    for (const [index, region] of this.#regions.entries()) {
+    for (let index = 0; index < this.#regions.length; index += 1) {
+      const region = this.#regions[index]!;
       const center = rectCenter(region.rect);
       // 中心落在更靠前的区域里 = 被盖住（弹窗正文被 ask 行盖住就是这种情况），
       // 它本来就不该被要求可点。

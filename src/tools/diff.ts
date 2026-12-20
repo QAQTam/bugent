@@ -40,42 +40,30 @@ export function diffLines(before: string, after: string): DiffLine[] {
     ];
   }
 
-  const n = a.length;
-  const m = b.length;
-  // dp[i][j] = a[i..] 与 b[j..] 的 LCS 长度
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-
-  for (let i = n - 1; i >= 0; i -= 1) {
-    const row = dp[i]!;
-    const next = dp[i + 1]!;
-    for (let j = m - 1; j >= 0; j -= 1) {
-      row[j] = a[i] === b[j] ? next[j + 1]! + 1 : Math.max(next[j]!, row[j + 1]!);
-    }
-  }
-
+  const hunks = Bun.diff.arrays(a, b);
   const out: DiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      out.push({ kind: " ", text: a[i]!, before: i + 1, after: j + 1 });
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      out.push({ kind: "-", text: a[i]!, before: i + 1 });
-      i += 1;
+  let beforeLine = 1;
+  let afterLine = 1;
+  for (let h = 0; h < hunks.length; h += 1) {
+    const hunk = hunks[h]!;
+    const values = hunk.value;
+    if (hunk.removed) {
+      for (let k = 0; k < values.length; k += 1) {
+        out.push({ kind: "-", text: values[k]!, before: beforeLine });
+        beforeLine += 1;
+      }
+    } else if (hunk.added) {
+      for (let k = 0; k < values.length; k += 1) {
+        out.push({ kind: "+", text: values[k]!, after: afterLine });
+        afterLine += 1;
+      }
     } else {
-      out.push({ kind: "+", text: b[j]!, after: j + 1 });
-      j += 1;
+      for (let k = 0; k < values.length; k += 1) {
+        out.push({ kind: " ", text: values[k]!, before: beforeLine, after: afterLine });
+        beforeLine += 1;
+        afterLine += 1;
+      }
     }
-  }
-  while (i < n) {
-    out.push({ kind: "-", text: a[i]!, before: i + 1 });
-    i += 1;
-  }
-  while (j < m) {
-    out.push({ kind: "+", text: b[j]!, after: j + 1 });
-    j += 1;
   }
 
   return out;
@@ -139,7 +127,8 @@ export function formatDiff(lines: readonly DiffLine[], header?: string): string 
   const startsAt = new Map(hunkRanges(lines).map((range) => [range.start, range]));
 
   const body: string[] = [];
-  for (const [index, line] of lines.entries()) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
     const range = startsAt.get(index);
     if (range !== undefined) body.push(hunkHeader(lines, range));
     body.push(`${formatGutter(line, width)}${line.kind}${line.text}`);
@@ -171,7 +160,8 @@ function hunkRanges(lines: readonly DiffLine[]): HunkRange[] {
     changed = false;
   };
 
-  for (const [index, line] of lines.entries()) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
     if (line.before === undefined && line.after === undefined) {
       flush(index);
       continue;

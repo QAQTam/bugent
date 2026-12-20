@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "module": "src/index.ts",
   "devDependencies": {
-    "@types/bun": "^1.4.2",
+    "@types/bun": "^1.5.0",
     "@typescript/native-preview": "7.0.0-dev.20260707.2"
   },
   "bin": {
@@ -15,14 +15,11 @@
     "start": "bun run src/index.ts",
     "test": "bun test",
     "typecheck": "tsgo --noEmit",
-    "build:sandbox": "bun run scripts/build-sandbox.ts",
     "tokenizer:fetch": "bun run scripts/fetch-tokenizer.ts",
     "prompt:dump": "bun run scripts/dump-tools.ts",
     "prompt:lab": "bun run scripts/prompt-lab.ts",
     "prompt:analyze": "bun run scripts/prompt-lab-analyze.ts",
-    "package:bugent": "bun run scripts/package-bugent.ts",
-    "runtime:install": "bun run scripts/install-bun-runtime.ts",
-    "package:bun-runtime": "bun run runtime/bun/scripts/package.ts"
+    "package:bugent": "bun run scripts/package-bugent.ts"
   },
   "type": "module",
   "dependencies": {
