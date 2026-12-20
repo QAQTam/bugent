@@ -24,11 +24,18 @@ import {
   RequestError,
   type AgentApp,
   type AgentContext,
-  type ContentBlock,
   type SessionConfigOption,
   type SessionUpdate,
   type ToolKind,
 } from "@agentclientprotocol/sdk/experimental/v2";
+import {
+  extractPromptText,
+  isAbortError,
+  literalPermissionRule,
+  MODE_OPTIONS,
+  toolKindFor,
+  toolTitleFor,
+} from "./shared.ts";
 import { createBugentAcpV1Agent } from "./v1.ts";
 import type { BugentConfig } from "../config/schema.ts";
 import { runUserTurn, type LoopHooks } from "../core/loop.ts";
@@ -78,41 +85,6 @@ interface AcpSessionEntry {
   client: AgentContext | undefined;
 }
 
-const MODE_OPTIONS: readonly { value: SandboxMode; name: string; description: string }[] = [
-  {
-    value: "read-only",
-    name: "Read-only",
-    description: "Read without prompting; prompt before writes or network access.",
-  },
-  {
-    value: "workspace-write",
-    name: "Workspace write",
-    description: "Allow workspace reads/writes; prompt before external writes or network access.",
-  },
-  {
-    value: "no-sandbox",
-    name: "No prompt",
-    description: "Approve all tool calls without prompting.",
-  },
-];
-
-function toolKindFor(name: string): ToolKind {
-  switch (name) {
-    case "read_file":
-      return "read";
-    case "write_file":
-    case "edit_file":
-    case "apply_patch":
-      return "edit";
-    case "bash":
-      return "execute";
-    case "todo_write":
-      return "think";
-    default:
-      return "other";
-  }
-}
-
 function buildConfigOptions(entry: AcpSessionEntry): SessionConfigOption[] {
   return [
     {
@@ -131,41 +103,9 @@ function buildConfigOptions(entry: AcpSessionEntry): SessionConfigOption[] {
   ];
 }
 
-function extractPromptText(blocks: readonly ContentBlock[]): string {
-  const parts: string[] = [];
-  for (let i = 0; i < blocks.length; i += 1) {
-    const block = blocks[i]!;
-    if (block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-    } else if (block.type === "resource_link" && typeof block.uri === "string") {
-      parts.push(block.uri);
-    } else if (block.type === "resource" && typeof block.resource === "object" && block.resource !== null) {
-      const resource = block.resource as { text?: unknown; uri?: unknown };
-      if (typeof resource.text === "string") parts.push(resource.text);
-      else if (typeof resource.uri === "string") parts.push(resource.uri);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
 function nextMessageId(entry: AcpSessionEntry, prefix: string): string {
   entry.msgCounter += 1;
   return `${prefix}-${entry.msgCounter}`;
-}
-
-function literalPermissionRule(request: PermissionRequest): PermissionRule {
-  return {
-    tool: request.tool,
-    ...(request.resource !== undefined ? { resource: request.resource } : {}),
-    decision: "allow",
-  };
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    (error instanceof DOMException && error.name === "AbortError") ||
-    (error instanceof Error && error.name === "AbortError")
-  );
 }
 
 async function sendUpdate(
@@ -529,8 +469,8 @@ export function createBugentAcpAgent(options: BugentAcpOptions): AgentApp {
             sessionUpdate: "tool_call_update",
             toolCallId: call.id,
             name: call.name,
-            title: call.name,
-            kind: toolKindFor(call.name),
+            title: toolTitleFor(call.name, call.args, entry.cwd),
+            kind: toolKindFor(call.name, call.args) as ToolKind,
             status: "in_progress",
             rawInput: call.args,
           });

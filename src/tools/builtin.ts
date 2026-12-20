@@ -11,6 +11,7 @@ import {
   createEditFileTool,
   createReadFileTool,
   createWriteFileTool,
+  type TextFileIO,
 } from "./files.ts";
 import { createTodoWriteTool } from "./todo.ts";
 import { createAskUserTool } from "./ask_user.ts";
@@ -38,6 +39,8 @@ export interface DefaultToolsOptions {
   allowNetwork?: boolean;
   /** 直接覆盖执行层（测试用，优先级最高）。 */
   runner?: ShellRunner;
+  /** 可选的宿主文本文件 I/O 适配器（如 ACP fs/read_text_file & fs/write_text_file）。 */
+  fileIO?: TextFileIO;
   /** 持久化 session 的 Goal controller；存在时 todo_write 进入 Goal 校验模式。 */
   goalController?: GoalController;
   /** 可选的子代理控制面；由 session runtime 注入 transport 与父身份。 */
@@ -81,10 +84,10 @@ export function createDefaultTools(options: DefaultToolsOptions = {}): ToolsSetu
 
   // 进程内工具：文件工具靠路径约束 + 档位门控，todo_write 无副作用
   const registry = new ToolRegistry()
-    .register(createReadFileTool())
-    .register(createWriteFileTool())
-    .register(createEditFileTool())
-    .register(createApplyPatchTool())
+    .register(createReadFileTool(options.fileIO))
+    .register(createWriteFileTool(options.fileIO))
+    .register(createEditFileTool(options.fileIO))
+    .register(createApplyPatchTool(options.fileIO))
     .register(
       createTodoWriteTool(
         options.goalController !== undefined

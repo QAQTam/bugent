@@ -1,5 +1,6 @@
 import type { JSONSchema } from "../provider/types.ts";
 import type { ResourceClaim } from "./locks.ts";
+import type { TextFileIO } from "./files.ts";
 import type { Tool, ToolCtx } from "./types.ts";
 import { applyPatchSummary, applyPatchToWorkspace } from "../patch/apply.ts";
 import { parsePatch } from "../patch/parser.ts";
@@ -75,7 +76,7 @@ function resourceClaims(input: unknown, ctx: ToolCtx): readonly ResourceClaim[] 
   }
 }
 
-export function createApplyPatchTool(): Tool<unknown, string> {
+export function createApplyPatchTool(fileIO?: TextFileIO): Tool<unknown, string> {
   return {
     name: APPLY_PATCH_TOOL_NAME,
     description: [
@@ -141,6 +142,7 @@ export function createApplyPatchTool(): Tool<unknown, string> {
     async run(input: unknown, ctx: ToolCtx): Promise<string> {
       const result = await applyPatchToWorkspace(patchText(input), ctx.cwd, {
         resolvePath: (path) => resolveForWrite(ctx.cwd, path, ctx.grant?.writeOutside === true),
+        ...(fileIO !== undefined ? { fileIO } : {}),
       });
       for (const edit of result.edits) ctx.onWorkspaceChange?.(edit);
       const lines = ["Success. Updated the following files:"];

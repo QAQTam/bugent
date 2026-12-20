@@ -287,6 +287,11 @@ export class SessionStore {
     this.#db.query("UPDATE sessions SET title = ? WHERE id = ?").run(title, id);
   }
 
+  deleteSession(id: string): boolean {
+    const result = this.#db.query("DELETE FROM sessions WHERE id = ?").run(id);
+    return result.changes > 0;
+  }
+
   /** 更新 session 级 provider/model；后续 runtime 重建以它为准。 */
   setModelProvider(id: string, model: string, providerId: string): void {
     this.#db

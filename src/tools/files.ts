@@ -30,6 +30,68 @@ import { compactDiff, diffLines, diffStat, formatDiff, type DiffLine } from "./d
 
 export const MAX_READ_LINES = 500;
 
+/**
+ * 可选的宿主文本文件 I/O 适配器（例如 ACP 的 `fs/read_text_file` / `fs/write_text_file`）。
+ *
+ * 返回 `undefined` / `false` 时自动回退到本地磁盘读写，因此非文本文件、
+ * 超大文件或宿主不支持时仍保持现有行为。
+ */
+export interface TextFileIO {
+  /** 读取行窗口（1-based line，最多 limit 行）。返回 undefined 表示回退到本地读取。 */
+  readWindow?(path: string, line: number, limit: number): Promise<string | undefined>;
+  /** 读取完整文本（供 write_file / edit_file）。返回 undefined 表示回退到本地读取。 */
+  readText?(path: string): Promise<string | undefined>;
+  /** 写入完整文本。返回 true 表示已由宿主处理，false 表示回退到本地原子写。 */
+  writeText?(path: string, content: string): Promise<boolean>;
+}
+
+function formatHostWindow(
+  display: string,
+  text: string,
+  offset: number,
+  limit: number,
+  maxChars: number,
+): string {
+  const rawLines = text.length === 0 ? [] : text.split("\n");
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
+  if (rawLines.length === 0) {
+    if (offset > 1) {
+      throw new Error(`offset ${offset} is beyond the end of ${display}`);
+    }
+    return `# ${display} (empty file)`;
+  }
+
+  const entries: string[] = [];
+  let chars = 0;
+  let clippedLine = false;
+  let lineNumber = offset - 1;
+  for (let i = 0; i < rawLines.length && entries.length < limit && chars < maxChars; i += 1) {
+    const line = rawLines[i]!.endsWith("\r") ? rawLines[i]!.slice(0, -1) : rawLines[i]!;
+    lineNumber = offset + i;
+    let entry = `${lineNumber}\t${line}`;
+    if (entry.length > maxChars) {
+      entry = `${entry.slice(0, maxChars)}…[line too long, truncated]`;
+      clippedLine = true;
+    }
+    entries.push(entry);
+    chars += entry.length + 1;
+  }
+
+  const notes: string[] = [];
+  if (clippedLine) {
+    notes.push("one or more lines were truncated due to length");
+  }
+  if (entries.length >= limit || rawLines.length > entries.length) {
+    notes.push(`continue with offset=${lineNumber + 1} if more lines exist`);
+  }
+  const header = `# ${display} (${offset}-${lineNumber})`;
+  return notes.length > 0
+    ? `${header}\n${entries.join("\n")}\n\n[${notes.join("; ")}]`
+    : `${header}\n${entries.join("\n")}`;
+}
+
 /* ------------------------------------------------------------------ */
 /* 路径解析：读 / 写两条不同的宽度                                       */
 /* ------------------------------------------------------------------ */
@@ -239,7 +301,7 @@ function optionalPositiveInt(value: unknown, field: string): number | undefined 
   return value;
 }
 
-export function createReadFileTool(): Tool<ReadFileInput, string> {
+export function createReadFileTool(fileIO?: TextFileIO): Tool<ReadFileInput, string> {
   return {
     name: "read_file",
     description: "Read a text file from the workspace; returns numbered lines.",
@@ -270,6 +332,16 @@ export function createReadFileTool(): Tool<ReadFileInput, string> {
       // 目录单独判断：否则 size 是 0，会掉进"文件不存在"分支，报错完全误导
       if (statSync(absolute, { throwIfNoEntry: false })?.isDirectory() === true) {
         throw new Error(`not a file, this is a directory: ${display}. Use exec ls to see what is inside`);
+      }
+
+      if (fileIO?.readWindow !== undefined) {
+        const hostText = await fileIO.readWindow(absolute, offset, limit);
+        if (hostText !== undefined) {
+          if (hostText.includes("\0")) {
+            throw new Error(`refusing to read a binary file: ${display}`);
+          }
+          return formatHostWindow(display, hostText, offset, limit, MAX_READ_CHARS);
+        }
       }
 
       const file = Bun.file(absolute);
@@ -370,7 +442,7 @@ export const WRITE_FILE_PARAMETERS: JSONSchema = {
   required: ["path", "content"],
 };
 
-export function createWriteFileTool(): Tool<WriteFileInput, string> {
+export function createWriteFileTool(fileIO?: TextFileIO): Tool<WriteFileInput, string> {
   return {
     name: "write_file",
     description: "Create or overwrite a file with the given content.",
@@ -402,9 +474,11 @@ export function createWriteFileTool(): Tool<WriteFileInput, string> {
       const display = relativeTo(ctx.cwd, absolute).replaceAll("\\", "/");
 
       // 先读旧内容，写完才能给出 diff（新建文件时旧内容为空）
-      const existed = await Bun.file(absolute).exists();
-      const fileStat = existed ? await stat(absolute) : undefined;
-      const before = existed ? await Bun.file(absolute).text() : "";
+      const hostBefore = await fileIO?.readText?.(absolute);
+      const existed = hostBefore !== undefined || (await Bun.file(absolute).exists());
+      const fileStat =
+        hostBefore === undefined && existed ? await stat(absolute).catch(() => undefined) : undefined;
+      const before = hostBefore ?? (existed ? await Bun.file(absolute).text() : "");
 
       // CRLF 文件沿用原换行风格：模型给的是 LF，落盘前按原文件展开。
       // lone \r 不展开（保守），只处理 \r\n ↔ \n。
@@ -413,10 +487,13 @@ export function createWriteFileTool(): Tool<WriteFileInput, string> {
           ? convertEnding(content, "\r\n")
           : content;
 
-      // 原子写 + TOCTOU 收窄（BUG-012）：临时文件、rename、四次边界复核都在
-      // atomicWriteWithin 里；越界授权时复核自动放宽。
-      const mode = fileStat?.mode === undefined ? undefined : fileStat.mode & 0o777;
-      await atomicWriteWithin(ctx.cwd, ctx.grant?.writeOutside === true, absolute, written, mode);
+      // 优先经宿主写入（如 ACP `fs/write_text_file` 同步编辑器 buffer），未处理时回退本地原子写。
+      const handledByHost =
+        fileIO?.writeText !== undefined ? await fileIO.writeText(absolute, written) : false;
+      if (!handledByHost) {
+        const mode = fileStat?.mode === undefined ? undefined : fileStat.mode & 0o777;
+        await atomicWriteWithin(ctx.cwd, ctx.grant?.writeOutside === true, absolute, written, mode);
+      }
 
       ctx.onWorkspaceChange?.({
         path: display,
@@ -546,7 +623,7 @@ function toLfSpace(original: string): { lf: string; map: number[]; len: number[]
   return { lf, map, len };
 }
 
-export function createEditFileTool(): Tool<EditFileInput, string> {
+export function createEditFileTool(fileIO?: TextFileIO): Tool<EditFileInput, string> {
   return {
     name: "edit_file",
     description: "Replace one exact string in a file.",
@@ -580,17 +657,24 @@ export function createEditFileTool(): Tool<EditFileInput, string> {
       const absolute = resolveWriteTarget(ctx, rawPath);
       const display = relativeTo(ctx.cwd, absolute).replaceAll("\\", "/");
 
+      const hostOriginal = await fileIO?.readText?.(absolute);
       const fileStat = await stat(absolute).catch(() => undefined);
-      if (fileStat === undefined) throw new Error(`file not found: ${display}`);
-      if (!fileStat.isFile()) throw new Error(`not a regular file: ${display}`);
-      // BUG-018：edit 是全文读 + 全文写 —— 读之前先看尺寸。
-      if (fileStat.size > MAX_PATCH_TARGET_BYTES) {
+      if (hostOriginal === undefined) {
+        if (fileStat === undefined) throw new Error(`file not found: ${display}`);
+        if (!fileStat.isFile()) throw new Error(`not a regular file: ${display}`);
+        // BUG-018：edit 是全文读 + 全文写 —— 读之前先看尺寸。
+        if (fileStat.size > MAX_PATCH_TARGET_BYTES) {
+          throw new Error(
+            `refusing to edit a ${fileStat.size}-byte file (limit ${MAX_PATCH_TARGET_BYTES}): ${display}`,
+          );
+        }
+      } else if (Buffer.byteLength(hostOriginal, "utf8") > MAX_PATCH_TARGET_BYTES) {
         throw new Error(
-          `refusing to edit a ${fileStat.size}-byte file (limit ${MAX_PATCH_TARGET_BYTES}): ${display}`,
+          `refusing to edit a ${Buffer.byteLength(hostOriginal, "utf8")}-byte file (limit ${MAX_PATCH_TARGET_BYTES}): ${display}`,
         );
       }
 
-      const original = await Bun.file(absolute).text();
+      const original = hostOriginal ?? (await Bun.file(absolute).text());
       if (original.includes("\0")) {
         throw new Error(`refusing to edit a binary file: ${display}`);
       }
@@ -645,9 +729,13 @@ export function createEditFileTool(): Tool<EditFileInput, string> {
         throw new Error(`edited content too large: ${updatedBytes} bytes, limit ${MAX_WRITE_BYTES}`);
       }
 
-      // 同 write_file：原子写 + TOCTOU 收窄（BUG-012）
-      const mode = fileStat.mode & 0o777;
-      await atomicWriteWithin(ctx.cwd, ctx.grant?.writeOutside === true, absolute, updated, mode);
+      // 优先经宿主写入（如 ACP `fs/write_text_file` 同步编辑器 buffer），未处理时回退本地原子写。
+      const handledByHost =
+        fileIO?.writeText !== undefined ? await fileIO.writeText(absolute, updated) : false;
+      if (!handledByHost) {
+        const mode = fileStat === undefined ? undefined : fileStat.mode & 0o777;
+        await atomicWriteWithin(ctx.cwd, ctx.grant?.writeOutside === true, absolute, updated, mode);
+      }
 
       ctx.onWorkspaceChange?.({
         path: display,

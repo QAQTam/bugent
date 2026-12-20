@@ -114,3 +114,60 @@ export async function probeContextWindow(
     clearTimeout(timer);
   }
 }
+
+export interface ProviderCatalog {
+  models: string[];
+  contextWindows: Map<string, number>;
+}
+
+/**
+ * 一次 `GET {baseUrl}/models` 同时拉取可用模型列表和各模型自报的上下文窗口。
+ * 供 ACP 等宿主 UI 的模型选择器与上下文占用条共用，失败时返回 undefined。
+ */
+export async function probeProviderCatalog(
+  options: Omit<ContextWindowProbeOptions, "model">,
+): Promise<ProviderCatalog | undefined> {
+  const base = options.baseUrl.replace(/\/+$/, "");
+  if (base.length === 0) return undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 2000);
+  try {
+    const doFetch = options.fetchImpl ?? fetch;
+    const response = await doFetch(`${base}/models`, {
+      method: "GET",
+      headers: {
+        accept: "application/json",
+        ...(options.apiKey !== undefined && options.apiKey.length > 0
+          ? { authorization: `Bearer ${options.apiKey}` }
+          : {}),
+        ...(options.headers ?? {}),
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) return undefined;
+    const body = (await response.json()) as unknown;
+    if (body === null || typeof body !== "object") return undefined;
+    const data = (body as { data?: unknown }).data;
+    if (!Array.isArray(data)) return undefined;
+    const models: string[] = [];
+    const contextWindows = new Map<string, number>();
+    const seen = new Set<string>();
+    for (let i = 0; i < data.length; i += 1) {
+      const entry = data[i];
+      if (entry === null || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.id !== "string" || record.id.length === 0) continue;
+      if (!seen.has(record.id)) {
+        seen.add(record.id);
+        models.push(record.id);
+      }
+      const window = readWindow(record);
+      if (window !== undefined) contextWindows.set(record.id, window);
+    }
+    return { models, contextWindows };
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}

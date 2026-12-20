@@ -7,6 +7,7 @@
 
 import type { ModelClient } from "../provider/types.ts";
 import { mainBranchId, type SessionStore } from "../store/repository.ts";
+import type { StoredMessage } from "./message.ts";
 import { AgentSession } from "./session.ts";
 
 export interface OpenSessionOptions {
@@ -21,12 +22,30 @@ export interface OpenSessionOptions {
   mcpManifest?: string;
   skillsManifest?: string;
   cwd: string;
+  /** 无 store 时用于内存重建（如运行期切换模型）保留消息历史。 */
+  restore?: readonly StoredMessage[];
 }
 
 export function openSession(options: OpenSessionOptions): AgentSession {
   const { store, sessionId } = options;
 
   if (store === undefined) {
+    if (options.restore !== undefined && options.restore.length > 0) {
+      let maxMsgId = -1;
+      for (let i = 0; i < options.restore.length; i += 1) {
+        const id = options.restore[i]!.msgid;
+        if (id > maxMsgId) maxMsgId = id;
+      }
+      return new AgentSession({
+        id: sessionId,
+        ...(options.branchId !== undefined ? { branchId: options.branchId } : {}),
+        system: options.systemPrompt,
+        client: options.client,
+        model: options.model,
+        restore: options.restore,
+        nextMsgId: maxMsgId + 1,
+      });
+    }
     return new AgentSession({
       id: sessionId,
       ...(options.branchId !== undefined ? { branchId: options.branchId } : {}),

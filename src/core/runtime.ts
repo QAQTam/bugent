@@ -6,11 +6,14 @@
  */
 
 import type { AgentSession } from "./session.ts";
+import type { StoredMessage } from "./message.ts";
 import type { PermissionGate } from "../permission/gate.ts";
 import type { PermissionRequest } from "../permission/policy.ts";
 import type { SandboxMode } from "../permission/mode.ts";
 import type { AuthorizationOutcome } from "../permission/authorization.ts";
 import type { ToolRegistry } from "../tools/types.ts";
+import type { ShellRunner } from "../tools/bash.ts";
+import type { TextFileIO } from "../tools/files.ts";
 import type { AuditTrail } from "../store/audit.ts";
 import type { ModelClient } from "../provider/types.ts";
 import type { PersistedProviderConfig } from "../provider/registry.ts";
@@ -121,6 +124,8 @@ export interface CreateSessionRuntimeOptions {
   goalContextRefresh?: "checkpoint" | "threshold" | "manual";
   cwd: string;
   store: SessionStore | undefined;
+  /** 无 store 时用于内存重建（如运行期切换模型）保留消息历史。 */
+  restore?: readonly StoredMessage[];
   /** 省略时沿用该 session 已保存的档位，再退回 workspace-write。 */
   mode?: SandboxMode;
   writablePaths?: readonly string[];
@@ -131,6 +136,10 @@ export interface CreateSessionRuntimeOptions {
    */
   allowNetwork?: boolean;
   passEnv?: readonly string[];
+  /** 可选的宿主文本文件 I/O 适配器（如 ACP fs/*）。 */
+  fileIO?: TextFileIO;
+  /** 可选的自定义命令执行器（如 ACP terminal/*）。 */
+  runner?: ShellRunner;
   policy: import("../permission/policy.ts").PermissionPolicy;
   interaction: SessionInteraction;
 }
@@ -206,6 +215,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     systemPrompt: options.systemPrompt,
     ...(mcpManifest !== undefined ? { mcpManifest } : {}),
     ...(skillsManifest !== undefined ? { skillsManifest } : {}),
+    ...(options.restore !== undefined ? { restore: options.restore } : {}),
     cwd: options.cwd,
   });
 
@@ -264,6 +274,8 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     ...(options.writablePaths !== undefined ? { writablePaths: options.writablePaths } : {}),
     ...(options.allowNetwork !== undefined ? { allowNetwork: options.allowNetwork } : {}),
     ...(options.passEnv !== undefined ? { passEnv: options.passEnv } : {}),
+    ...(options.fileIO !== undefined ? { fileIO: options.fileIO } : {}),
+    ...(options.runner !== undefined ? { runner: options.runner } : {}),
     ...(goalController !== undefined ? { goalController } : {}),
     agentTools: {
       transport: agentTransport,

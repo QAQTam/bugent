@@ -2,6 +2,7 @@ import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs
 import { realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { relativeTo, resolveWithin } from "../tools/paths.ts";
+import type { TextFileIO } from "../tools/files.ts";
 import type { WorkspaceFileEdit } from "../core/workspace.ts";
 import { deriveNewContentsFromChunks } from "./file-update.ts";
 import { parsePatch, type ParseMode } from "./parser.ts";
@@ -21,6 +22,8 @@ export interface ApplyPatchToWorkspaceOptions {
    * 会在解析这一步直接抛错，永远走不到闸门。
    */
   readonly resolvePath?: (path: string) => string;
+  /** 可选的宿主文本文件 I/O 适配器（如 ACP fs/read_text_file & fs/write_text_file）。 */
+  readonly fileIO?: TextFileIO;
 }
 
 export interface ApplyPatchToWorkspaceResult {
@@ -84,10 +87,17 @@ async function atomicWrite(path: string, text: string, mode: number | undefined)
   }
 }
 
-async function restoreFiles(originals: ReadonlyMap<string, ExistingFile>): Promise<void> {
+async function restoreFiles(
+  originals: ReadonlyMap<string, ExistingFile>,
+  fileIO?: TextFileIO,
+): Promise<void> {
   for (const [path, original] of originals) {
-    if (original.exists) await atomicWrite(path, original.text, original.mode);
-    else await unlink(path).catch(() => {});
+    if (original.exists) {
+      const handled = fileIO?.writeText !== undefined ? await fileIO.writeText(path, original.text) : false;
+      if (!handled) await atomicWrite(path, original.text, original.mode);
+    } else {
+      await unlink(path).catch(() => {});
+    }
   }
 }
 
@@ -109,6 +119,26 @@ export async function applyPatchToWorkspace(
   const load = async (path: string): Promise<ExistingFile> => {
     const known = originals.get(path);
     if (known !== undefined) return known;
+    const hostText = await options.fileIO?.readText?.(path);
+    if (hostText !== undefined) {
+      const byteLength = Buffer.byteLength(hostText, "utf8");
+      if (byteLength > MAX_PATCH_TARGET_BYTES) {
+        throw new Error(
+          `refusing to patch a ${byteLength}-byte file (limit ${MAX_PATCH_TARGET_BYTES}): ${path}`,
+        );
+      }
+      if (hostText.includes("\0")) {
+        throw new Error(`refusing to modify a binary file: ${path}`);
+      }
+      const fileStat = await stat(path).catch(() => undefined);
+      const original: ExistingFile = {
+        exists: true,
+        text: hostText,
+        mode: fileStat?.isFile() ? fileStat.mode & 0o777 : undefined,
+      };
+      originals.set(path, original);
+      return original;
+    }
     const original = await readExisting(path);
     originals.set(path, original);
     return original;
@@ -208,18 +238,21 @@ export async function applyPatchToWorkspace(
     resolveWithin(cwd, real);
   };
   try {
-    for (const [path, after] of states) {
-      if (after === undefined) continue;
-      await mkdir(dirname(path), { recursive: true });
-      verifyInsideWorkspace(dirname(path));
-      const temp = `${path}.bugent-patch-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      const original = await load(path);
-      await writeFile(temp, after, {
-        encoding: "utf8",
-        ...(original.mode !== undefined ? { mode: original.mode } : {}),
-      });
-      if (original.mode !== undefined) await chmod(temp, original.mode);
-      stagedTemps.set(path, temp);
+    const useHostWrite = options.fileIO?.writeText !== undefined;
+    if (!useHostWrite) {
+      for (const [path, after] of states) {
+        if (after === undefined) continue;
+        await mkdir(dirname(path), { recursive: true });
+        verifyInsideWorkspace(dirname(path));
+        const temp = `${path}.bugent-patch-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        const original = await load(path);
+        await writeFile(temp, after, {
+          encoding: "utf8",
+          ...(original.mode !== undefined ? { mode: original.mode } : {}),
+        });
+        if (original.mode !== undefined) await chmod(temp, original.mode);
+        stagedTemps.set(path, temp);
+      }
     }
 
     for (const [path, after] of states) {
@@ -227,8 +260,23 @@ export async function applyPatchToWorkspace(
         verifyInsideWorkspace(dirname(path));
         await unlink(path);
       } else {
-        const temp = stagedTemps.get(path);
-        if (temp === undefined) throw new Error(`internal: missing staged temp for ${path}`);
+        if (useHostWrite) {
+          const handled = await options.fileIO!.writeText!(path, after);
+          if (handled) continue;
+        }
+        let temp = stagedTemps.get(path);
+        if (temp === undefined) {
+          await mkdir(dirname(path), { recursive: true });
+          verifyInsideWorkspace(dirname(path));
+          temp = `${path}.bugent-patch-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+          const original = await load(path);
+          await writeFile(temp, after, {
+            encoding: "utf8",
+            ...(original.mode !== undefined ? { mode: original.mode } : {}),
+          });
+          if (original.mode !== undefined) await chmod(temp, original.mode);
+          stagedTemps.set(path, temp);
+        }
         verifyInsideWorkspace(dirname(path));
         await rename(temp, path);
         verifyInsideWorkspace(path);
@@ -237,7 +285,7 @@ export async function applyPatchToWorkspace(
   } catch (error) {
     for (const temp of stagedTemps.values()) await unlink(temp).catch(() => {});
     try {
-      await restoreFiles(originals);
+      await restoreFiles(originals, options.fileIO);
     } catch (rollbackError) {
       throw new Error(
         `apply_patch commit failed and rollback also failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,

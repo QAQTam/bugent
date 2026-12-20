@@ -19,7 +19,8 @@
     "prompt:dump": "bun run scripts/dump-tools.ts",
     "prompt:lab": "bun run scripts/prompt-lab.ts",
     "prompt:analyze": "bun run scripts/prompt-lab-analyze.ts",
-    "package:bugent": "bun run scripts/package-bugent.ts"
+    "package:bugent": "bun run scripts/package-bugent.ts",
+    "build:aot": "bun run scripts/package-bugent.ts --aot"
   },
   "type": "module",
   "dependencies": {
