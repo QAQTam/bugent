@@ -11,6 +11,7 @@
  */
 
 import { createInterface } from "node:readline/promises";
+import { runAcpServer } from "./acp/server.ts";
 import { combineHooks, runUserTurn, type LoopHooks, type TurnResult } from "./core/loop.ts";
 import { ProviderRegistry, parseModelRef, type PersistedProviderConfig } from "./provider/registry.ts";
 import { createDefaultTools } from "./tools/builtin.ts";
@@ -77,6 +78,8 @@ interface CliOptions {
   resume?: string;
   /** 只列出会话后退出。 */
   sessions: boolean;
+  /** 启动 ACP v2 stdio server。 */
+  acp: boolean;
 }
 
 const HELP = `bugent — 终端里的 AI agent
@@ -84,6 +87,7 @@ const HELP = `bugent — 终端里的 AI agent
 用法：
   bugent                     交互式对话（TUI）
   bugent -p "写个 hello"      一次性执行
+  bugent acp                 启动 ACP v2 stdio 服务（供 IDE / 前端接入）
 
 选项：
   -v, --version              显示版本
@@ -138,10 +142,15 @@ export function parseArgs(argv: string[]): CliOptions {
     allowNetwork: false,
     noPersist: false,
     sessions: false,
+    acp: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "acp" && i === 0) {
+      options.acp = true;
+      continue;
+    }
     switch (arg) {
       case "-p":
       case "--prompt": {
@@ -337,6 +346,41 @@ async function main(): Promise<void> {
   if (options.sessions) {
     listSessions(store);
     store?.close();
+    return;
+  }
+
+  if (options.acp) {
+    const startedMcp = await startConfiguredMcp({ config: config.mcp, cwd: options.cwd });
+    if (startedMcp.disabledReason !== undefined) {
+      process.stderr.write(`${startedMcp.disabledReason}\n`);
+    }
+    const startedSkills = await startConfiguredSkills({ config: config.skills, cwd: options.cwd });
+    const defaultMode: SandboxMode =
+      options.mode ?? (options.noSandbox ? "no-sandbox" : undefined) ?? config.sandbox?.mode ?? "workspace-write";
+    const templateRules = createDefaultTools({ mode: defaultMode }).registry.defaultPermissionRules();
+    const credentials = createCredentialStore();
+    const storedApiKey = await credentials.get(`acp:${providerId}`, providerId);
+    try {
+      await runAcpServer({
+        config,
+        registry,
+        providerId,
+        model,
+        systemPrompt,
+        cwd: options.cwd,
+        store,
+        defaultMode,
+        allowAllPermissions: options.yes,
+        templateRules,
+        ...(startedMcp.manager !== undefined ? { mcpManager: startedMcp.manager } : {}),
+        skillManager: startedSkills.manager,
+        ...(storedApiKey !== undefined ? { apiKey: storedApiKey } : {}),
+        ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
+      });
+    } finally {
+      await startedMcp.manager?.close();
+      store?.close();
+    }
     return;
   }
 
