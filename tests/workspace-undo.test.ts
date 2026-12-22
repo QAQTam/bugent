@@ -72,6 +72,28 @@ describe("workspace patch", () => {
     expect(hashContent("abc")).toBe(hashContent("abc"));
     expect(hashContent("abc")).not.toBe(hashContent("abd"));
   });
+
+  test("大文件跨段小改动通过 Bun.diff 产出紧凑 patch 并可无损往返", () => {
+    const lines = Array.from({ length: 1_500 }, (_, i) => `line-${i}`);
+    const before = `${lines.join("\n")}\n`;
+    const edited = [...lines];
+    edited[10] = "line-10-edited";
+    edited[1_400] = "line-1400-edited";
+    const after = `${edited.join("\n")}\n`;
+
+    const forward = diffPatch(before, after);
+    // 两处相距 1390 行的改动：以前 DP 会因 1390*1390 > 250_000 退化成整段替换，
+    // 现在 Bun.diff.arrays 应拆成 2 个精准的小 op。
+    expect(forward.ops).toHaveLength(2);
+
+    const applied = applyPatch(before, forward);
+    expect(applied.ok).toBe(true);
+    if (applied.ok) expect(applied.text).toBe(after);
+
+    const undone = applyPatch(after, reversePatch(forward));
+    expect(undone.ok).toBe(true);
+    if (undone.ok) expect(undone.text).toBe(before);
+  });
 });
 
 describe("文件工具上报工作区变更", () => {

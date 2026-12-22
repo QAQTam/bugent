@@ -8,7 +8,7 @@ import {
   diffStat,
   formatDiff,
   formatDiffStat,
-  MAX_DIFF_LINES,
+  MAX_DIFF_EDIT_LENGTH,
   parseDiffLine,
   parseDiffStat,
 } from "../src/tools/diff.ts";
@@ -82,10 +82,27 @@ describe("diff", () => {
     ]);
   });
 
-  test("行号：超大文件退化成摘要时两边都不给行号", () => {
-    const huge = Array.from({ length: MAX_DIFF_LINES + 1 }, (_, i) => `line${i}`).join("\n");
+  test("行号：超大编辑距离退化成摘要时两边都不给行号", () => {
+    const huge = Array.from({ length: MAX_DIFF_EDIT_LENGTH + 50 }, (_, i) => `line${i}`).join("\n");
     const lines = diffLines(huge, "small");
     expect(lines.every((line) => line.before === undefined && line.after === undefined)).toBe(true);
+  });
+
+  test("大文件小改动（超过千行但编辑距离小）仍产出精确行级 diff 与真实行号", () => {
+    const before = Array.from({ length: 2_000 }, (_, i) => `line${i + 1}`).join("\n");
+    const after = before.replace("line1500", "LINE_1500_UPDATED");
+    const compact = compactDiff(diffLines(before, after));
+
+    expect(compact.find((line) => line.kind === "-")).toEqual({
+      kind: "-",
+      text: "line1500",
+      before: 1500,
+    });
+    expect(compact.find((line) => line.kind === "+")).toEqual({
+      kind: "+",
+      text: "LINE_1500_UPDATED",
+      after: 1500,
+    });
   });
 
   test("行号：compactDiff 之后仍然指向真实文件行（省略的不是行号）", () => {
@@ -138,7 +155,7 @@ describe("diff", () => {
     expect(compactDiff(diffLines("same\n", "same\n"))).toEqual([]);
   });
 
-  test("超大内容退化为行数摘要，不建 DP 表", () => {
+  test("超大变更规模退化为行数摘要（受 maxEditLength 保护）", () => {
     const huge = Array.from({ length: 2000 }, (_, i) => `l${i}`).join("\n");
     const lines = diffLines(huge, "small");
     expect(lines[0]?.text).toContain("no line-by-line diff");
@@ -428,13 +445,13 @@ describe("diff 统计徽标", () => {
     expect(plain).toBe("⏺ Edit src/a.ts  +1 -1");
   });
 
-  test("标记列铺底色，正文与上下文行不着底", () => {
+  test("标记列铺底色，纯增删与上下文正文不着底，成对变更仅变动词着底", () => {
     const item: ToolItem = {
       kind: "tool",
       callId: "c1",
       name: "edit_file",
       args: { path: "src/a.ts" },
-      output: "已编辑 src/a.ts\n unchanged\n-old line\n+new line",
+      output: "已编辑 src/a.ts\n unchanged\n-old line\n+new line\n context\n+solo added",
       ok: true,
       done: true,
       progress: "",
@@ -442,26 +459,28 @@ describe("diff 统计徽标", () => {
     };
 
     const lines = renderDiffTool(item, 60);
-    const addLine = lines.find((line) => line.includes("new line"))!;
-    const delLine = lines.find((line) => line.includes("old line"))!;
-    const ctxLine = lines.find((line) => line.includes("unchanged"))!;
+    const strip = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
+    const addLine = lines.find((line) => strip(line) === "  +new line")!;
+    const delLine = lines.find((line) => strip(line) === "  -old line")!;
+    const soloAddLine = lines.find((line) => strip(line) === "  +solo added")!;
+    const ctxLine = lines.find((line) => strip(line).includes("unchanged"))!;
     const bgCount = (line: string) => (line.match(/\x1b\[48;[0-9;]*m/g) ?? []).length;
 
-    // 底色恰好一个，且盖在标记列（正文不着底）
-    expect(bgCount(addLine)).toBe(1);
-    expect(bgCount(delLine)).toBe(1);
+    // 上下文行完全不着底；未配对的纯增行只有标记列着底（正文不着底）
     expect(ctxLine).not.toContain("\x1b[48;");
+    expect(bgCount(soloAddLine)).toBe(1);
+    expect(soloAddLine.indexOf("\x1b[48;")).toBeLessThan(soloAddLine.indexOf("  +"));
+    expect(soloAddLine.split("\x1b[0m")[1]!).not.toContain("\x1b[48;");
 
-    // 底色序列在标记列之前；正文（第一个 RESET 之后）不再带底色
+    // 成对修改行：标记列 + 变动词（old / new）着底，未变词（" line"）不着底
+    expect(bgCount(addLine)).toBe(2);
+    expect(bgCount(delLine)).toBe(2);
     expect(addLine.indexOf("\x1b[48;")).toBeLessThan(addLine.indexOf("  +"));
     expect(delLine.indexOf("\x1b[48;")).toBeLessThan(delLine.indexOf("  -"));
-    expect(addLine.split("\x1b[0m")[1]!).not.toContain("\x1b[48;");
-    expect(delLine.split("\x1b[0m")[1]!).not.toContain("\x1b[48;");
-
-    // 文本布局没变：仍是 `  +正文` / `  -正文`
-    const strip = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
-    expect(strip(addLine)).toBe("  +new line");
-    expect(strip(delLine)).toBe("  -old line");
+    const addTail = addLine.slice(addLine.indexOf(" line"));
+    const delTail = delLine.slice(delLine.indexOf(" line"));
+    expect(addTail).not.toContain("\x1b[48;");
+    expect(delTail).not.toContain("\x1b[48;");
   });
 
   test("窄屏时压缩摘要但保留徽标", () => {
@@ -1000,5 +1019,34 @@ describe("文件工具卡片 · 显示名与徽标", () => {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width);
       }
     }
+  });
+
+  test("diff 面板对成对变更行做词级高亮，并保持文本与宽度不变量", () => {
+    const item = fileItem({
+      name: "edit_file",
+      output: formatDiff(
+        diffLines("const timeout = 1000;\n", "const timeout = 5000;\n"),
+        "edited src/a.ts",
+      ),
+    });
+
+    const rawLines = renderDiffTool(item, 80);
+    const minusLine = rawLines.find((line) => Bun.stripANSI(line).includes("-const timeout = 1000;"));
+    const plusLine = rawLines.find((line) => Bun.stripANSI(line).includes("+const timeout = 5000;"));
+    expect(minusLine).toBeDefined();
+    expect(plusLine).toBeDefined();
+
+    // 除去左侧 `  -` / `  +` 标记底色外，正文中只有变动词（1000 / 5000）再次出现背景色序列 `\x1b[48;`
+    expect((minusLine!.match(/\x1b\[48;/g) ?? []).length).toBe(2);
+    expect((plusLine!.match(/\x1b\[48;/g) ?? []).length).toBe(2);
+
+    // 整行完全重写（无公共非空词）时不额外给正文铺背景色，只有左侧标记有 1 次背景色
+    const replaced = fileItem({
+      name: "edit_file",
+      output: formatDiff(diffLines("alpha\n", "omega\n"), "edited src/a.ts"),
+    });
+    const replacedRaw = renderDiffTool(replaced, 80);
+    const replacedMinus = replacedRaw.find((line) => Bun.stripANSI(line).includes("-alpha"))!;
+    expect((replacedMinus.match(/\x1b\[48;/g) ?? []).length).toBe(1);
   });
 });

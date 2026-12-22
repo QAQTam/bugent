@@ -15,6 +15,7 @@ import { runAcpServer } from "./acp/server.ts";
 import { combineHooks, runUserTurn, type LoopHooks, type TurnResult } from "./core/loop.ts";
 import { ProviderRegistry, parseModelRef, type PersistedProviderConfig } from "./provider/registry.ts";
 import { createDefaultTools } from "./tools/builtin.ts";
+import { BackgroundTaskManager } from "./tools/background-tasks.ts";
 import { loadConfig } from "./config/load.ts";
 import { loadSystemPrompt } from "./config/system-prompt.ts";
 import type { BugentConfig } from "./config/schema.ts";
@@ -357,7 +358,10 @@ async function main(): Promise<void> {
     const startedSkills = await startConfiguredSkills({ config: config.skills, cwd: options.cwd });
     const defaultMode: SandboxMode =
       options.mode ?? (options.noSandbox ? "no-sandbox" : undefined) ?? config.sandbox?.mode ?? "workspace-write";
-    const templateRules = createDefaultTools({ mode: defaultMode }).registry.defaultPermissionRules();
+    const templateRules = createDefaultTools({
+      mode: defaultMode,
+      backgroundTasks: new BackgroundTaskManager(),
+    }).registry.defaultPermissionRules();
     const credentials = createCredentialStore();
     const storedApiKey = await credentials.get(`acp:${providerId}`, providerId);
     try {
@@ -549,6 +553,11 @@ async function main(): Promise<void> {
   goalController?.ensureContext();
 
   let audit: AuditTrail | undefined;
+  const backgroundTasks = new BackgroundTaskManager({
+    onComplete: (_task, notification) => {
+      activeSession?.enqueueInjection(notification, "task");
+    },
+  });
   const tools = createDefaultTools({
     mode,
     ...(config.sandbox?.writablePaths !== undefined
@@ -557,6 +566,7 @@ async function main(): Promise<void> {
     ...(allowNetwork ? { allowNetwork: true } : {}),
     ...(config.sandbox?.passEnv !== undefined ? { passEnv: config.sandbox.passEnv } : {}),
     ...(goalController !== undefined ? { goalController } : {}),
+    backgroundTasks,
     agentTools: {
       transport: agentTransport,
       parent: {
@@ -931,6 +941,7 @@ async function main(): Promise<void> {
       prompter.close();
     }
   } finally {
+    await backgroundTasks.dispose();
     await agentTransport.dispose();
     await startedMcp.manager?.close();
     store?.close();

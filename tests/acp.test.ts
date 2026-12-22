@@ -967,4 +967,116 @@ describe("ACP v1 helpers and features", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v1 & v2 session/request_permission carry the real active toolCallId", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bugent-acp-perm-"));
+    const target = join(dir, "perm.txt");
+    writeFileSync(target, "before\n", "utf8");
+    const prevToolCall = Bun.env.BUGENT_MOCK_TOOL_CALL;
+    try {
+      Bun.env.BUGENT_MOCK_TOOL_CALL = JSON.stringify({
+        name: "write_file",
+        args: { path: "perm.txt", content: "after\n" },
+      });
+
+      const registry = new ProviderRegistry().register({ id: "mock", endpoint: "mock" });
+      const skillManager = await SkillManager.create({ cwd: dir, disableDefaults: true });
+      const sharedOptions = {
+        config: { model: "echo", providers: [{ id: "mock", endpoint: "mock" as const }] },
+        registry,
+        providerId: "mock",
+        model: "echo",
+        systemPrompt: "You are a test assistant.",
+        cwd: dir,
+        store: undefined,
+        defaultMode: "read-only" as const,
+        allowAllPermissions: false,
+        templateRules: createDefaultTools({ mode: "read-only" }).registry.defaultPermissionRules(),
+        skillManager,
+      };
+
+      // ACP v1
+      const v1Updates: SessionUpdateV1[] = [];
+      let v1PermToolCallId: string | undefined;
+      const v1App = createBugentAcpV1Agent(sharedOptions);
+      const v1Client = clientV1()
+        .onNotification("session/update", ({ params }) => {
+          v1Updates.push(params.update);
+        })
+        .onRequest("session/request_permission", ({ params }) => {
+          v1PermToolCallId = params.toolCall.toolCallId;
+          return { outcome: { outcome: "selected", optionId: "reject_once" } };
+        });
+
+      await v1Client.connectWith(v1App, async (agent) => {
+        await agent.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION_V1,
+          clientInfo: { name: "test-perm-v1", version: "0.0.1" },
+        });
+        const created = await agent.request("session/new", { cwd: dir, mcpServers: [] });
+        await agent.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "write file" }],
+        });
+      });
+
+      const v1ToolCall = v1Updates.find(
+        (u): u is Extract<SessionUpdateV1, { sessionUpdate: "tool_call" }> =>
+          u.sessionUpdate === "tool_call",
+      );
+      expect(v1ToolCall?.toolCallId).toBeDefined();
+      expect(v1PermToolCallId).toBe(v1ToolCall?.toolCallId);
+      expect(v1PermToolCallId?.startsWith("perm-")).toBe(false);
+
+      // ACP v2
+      const v2Updates: SessionUpdate[] = [];
+      let v2Subject: unknown;
+      let resolveIdle: (() => void) | undefined;
+      const idlePromise = new Promise<void>((resolve) => {
+        resolveIdle = resolve;
+      });
+      const v2App = createBugentAcpAgent(sharedOptions);
+      const v2Client = client()
+        .onNotification("session/update", ({ params }) => {
+          v2Updates.push(params.update);
+          if (params.update.sessionUpdate === "state_update" && params.update.state === "idle") {
+            resolveIdle?.();
+          }
+        })
+        .onRequest("session/request_permission", ({ params }) => {
+          v2Subject = params.subject;
+          return { outcome: { outcome: "selected", optionId: "reject_once" } };
+        });
+
+      await v2Client.connectWith(v2App, async (agent) => {
+        await agent.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          info: { name: "test-perm-v2", version: "0.0.1" },
+        });
+        const created = await agent.request("session/new", { cwd: dir });
+        await agent.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "write file" }],
+        });
+        await idlePromise;
+      });
+
+      const v2ToolCall = v2Updates.find(
+        (u): u is Extract<SessionUpdate, { sessionUpdate: "tool_call_update" }> =>
+          u.sessionUpdate === "tool_call_update",
+      );
+      expect(v2ToolCall?.toolCallId).toBeDefined();
+      expect(v2Subject).toMatchObject({
+        type: "tool_call",
+        toolCall: {
+          toolCallId: v2ToolCall?.toolCallId,
+          status: "pending",
+        },
+      });
+    } finally {
+      if (prevToolCall === undefined) delete Bun.env.BUGENT_MOCK_TOOL_CALL;
+      else Bun.env.BUGENT_MOCK_TOOL_CALL = prevToolCall;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

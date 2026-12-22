@@ -19,6 +19,7 @@ import { optionLabel, type AskUserAnswer, type AskUserQuestion } from "../core/a
 import {
   buildShellArgv,
   resolveShell,
+  type ManagedShellProcess,
   type ShellResult,
   type ShellRunOptions,
   type ShellRunner,
@@ -88,7 +89,7 @@ export function createAcpFileIO(host: AcpHostContext): TextFileIO {
 
 export interface AcpTerminalRunnerOptions extends AcpHostContext {
   fallback: ShellRunner;
-  onTerminalCreated?(terminalId: string): void;
+  onTerminalCreated?(terminalId: string, callId?: string): void;
 }
 
 function toEnvArray(env: Record<string, string | undefined> | undefined): { name: string; value: string }[] {
@@ -103,59 +104,93 @@ function toEnvArray(env: Record<string, string | undefined> | undefined): { name
   return entries;
 }
 
-export function createAcpTerminalRunner(options: AcpTerminalRunnerOptions): ShellRunner {
+function wrapFallbackRun(runner: ShellRunner, runOptions: ShellRunOptions): ManagedShellProcess {
+  let lastOutput = "";
+  let lastTruncated = false;
+  const done = runner.run(runOptions).then((res) => {
+    lastOutput = [res.stdout, res.stderr].filter((s) => s.length > 0).join("\n");
+    lastTruncated = res.truncated;
+    return res;
+  });
   return {
-    async run(runOptions: ShellRunOptions): Promise<ShellResult> {
-      const client = options.getClient();
-      if (client === undefined || options.getCapabilities()?.terminal !== true) {
-        return options.fallback.run(runOptions);
-      }
+    done,
+    async readOutput() {
+      return { output: lastOutput, truncated: lastTruncated };
+    },
+    kill() {},
+  };
+}
 
-      const sessionId = options.getSessionId();
-      const argv = buildShellArgv(runOptions.shell ?? resolveShell(), runOptions.command);
-      const env = toEnvArray(runOptions.env);
-      const startedAt = Date.now();
+export function createAcpTerminalRunner(options: AcpTerminalRunnerOptions): ShellRunner {
+  const startManaged = async (runOptions: ShellRunOptions): Promise<ManagedShellProcess> => {
+    const client = options.getClient();
+    if (client === undefined || options.getCapabilities()?.terminal !== true) {
+      return options.fallback.start !== undefined
+        ? options.fallback.start(runOptions)
+        : wrapFallbackRun(options.fallback, runOptions);
+    }
 
-      let terminalId: string;
-      try {
-        const created = await client.request<CreateTerminalResponse>("terminal/create", {
-          sessionId,
-          command: argv[0]!,
-          args: argv.slice(1),
-          cwd: runOptions.cwd,
-          ...(env.length > 0 ? { env } : {}),
-          outputByteLimit: runOptions.maxOutputBytes,
-        });
-        terminalId = created.terminalId;
-      } catch {
-        return options.fallback.run(runOptions);
-      }
+    const sessionId = options.getSessionId();
+    const argv = buildShellArgv(runOptions.shell ?? resolveShell(), runOptions.command);
+    const env = toEnvArray(runOptions.env);
+    const startedAt = Date.now();
 
-      options.onTerminalCreated?.(terminalId);
+    let terminalId: string;
+    try {
+      const created = await client.request<CreateTerminalResponse>("terminal/create", {
+        sessionId,
+        command: argv[0]!,
+        args: argv.slice(1),
+        cwd: runOptions.cwd,
+        ...(env.length > 0 ? { env } : {}),
+        outputByteLimit: runOptions.maxOutputBytes,
+      });
+      terminalId = created.terminalId;
+    } catch {
+      return options.fallback.start !== undefined
+        ? options.fallback.start(runOptions)
+        : wrapFallbackRun(options.fallback, runOptions);
+    }
 
-      let timedOut = false;
-      let aborted = false;
-      let exitCode: number | null = null;
-      let signalCode: string | null = null;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+    options.onTerminalCreated?.(terminalId, runOptions.callId);
 
-      const killBestEffort = (): void => {
-        void client
-          .request("terminal/kill", { sessionId, terminalId })
-          .catch(() => undefined);
-      };
+    let timedOut = false;
+    let aborted = false;
+    let killed = false;
+    let released = false;
+    let settled = false;
+    let exitCode: number | null = null;
+    let signalCode: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-      let abortResolve: (() => void) | undefined;
-      const onAbort = (): void => {
-        aborted = true;
-        killBestEffort();
-        abortResolve?.();
-      };
+    const killRemote = async (): Promise<void> => {
+      if (killed || released) return;
+      killed = true;
+      await client
+        .request("terminal/kill", { sessionId, terminalId })
+        .catch(() => undefined);
+    };
 
+    const releaseRemote = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      await client
+        .request("terminal/release", { sessionId, terminalId })
+        .catch(() => undefined);
+    };
+
+    let abortResolve: (() => void) | undefined;
+    const onAbort = (): void => {
+      aborted = true;
+      void killRemote();
+      abortResolve?.();
+    };
+
+    const done = (async (): Promise<ShellResult> => {
       try {
         if (runOptions.signal.aborted) {
           aborted = true;
-          killBestEffort();
+          await killRemote();
         } else {
           runOptions.signal.addEventListener("abort", onAbort, { once: true });
           const waitPromise = client
@@ -163,43 +198,56 @@ export function createAcpTerminalRunner(options: AcpTerminalRunnerOptions): Shel
               sessionId,
               terminalId,
             })
-            .then((res) => ({ kind: "exited" as const, res }));
+            .then((res) => ({ kind: "exited" as const, res }))
+            .catch(() => ({ kind: "exited" as const, res: {} as WaitForTerminalExitResponse }));
 
-          const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
-            timer = setTimeout(() => {
-              timedOut = true;
-              killBestEffort();
-              resolve({ kind: "timeout" });
-            }, runOptions.timeoutMs);
-          });
+          const racers: Promise<
+            { kind: "exited"; res: WaitForTerminalExitResponse } | { kind: "timeout" } | { kind: "abort" }
+          >[] = [waitPromise];
 
-          const abortPromise = new Promise<{ kind: "abort" }>((resolve) => {
-            if (runOptions.signal.aborted) {
-              resolve({ kind: "abort" });
-              return;
-            }
-            abortResolve = () => resolve({ kind: "abort" });
-          });
+          if (runOptions.noTimeout !== true) {
+            racers.push(
+              new Promise<{ kind: "timeout" }>((resolve) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  void killRemote();
+                  resolve({ kind: "timeout" });
+                }, runOptions.timeoutMs);
+              }),
+            );
+          }
 
-          const outcome = await Promise.race([waitPromise, timeoutPromise, abortPromise]);
+          racers.push(
+            new Promise<{ kind: "abort" }>((resolve) => {
+              if (runOptions.signal.aborted) {
+                resolve({ kind: "abort" });
+                return;
+              }
+              abortResolve = () => resolve({ kind: "abort" });
+            }),
+          );
+
+          const outcome = await Promise.race(racers);
           if (outcome.kind === "exited") {
             exitCode = outcome.res.exitCode ?? null;
             signalCode = outcome.res.signal ?? null;
           } else {
             // Give the killed process a brief chance to settle exitStatus before reading output.
             await Promise.race([
-              waitPromise.then((settled) => {
-                exitCode = settled.res.exitCode ?? null;
-                signalCode = settled.res.signal ?? null;
+              waitPromise.then((res) => {
+                exitCode = res.res.exitCode ?? null;
+                signalCode = res.res.signal ?? null;
               }),
               new Promise<void>((resolve) => setTimeout(resolve, 250)),
             ]).catch(() => undefined);
           }
         }
 
-        const outputRes = await client
-          .request<TerminalOutputResponse>("terminal/output", { sessionId, terminalId })
-          .catch(() => undefined);
+        const outputRes = released
+          ? undefined
+          : await client
+              .request<TerminalOutputResponse>("terminal/output", { sessionId, terminalId })
+              .catch(() => undefined);
         const output = outputRes?.output ?? "";
         if (exitCode === null && outputRes?.exitStatus?.exitCode != null) {
           exitCode = outputRes.exitStatus.exitCode;
@@ -222,11 +270,48 @@ export function createAcpTerminalRunner(options: AcpTerminalRunnerOptions): Shel
           signalCode,
         };
       } finally {
+        settled = true;
         if (timer !== undefined) clearTimeout(timer);
         runOptions.signal.removeEventListener("abort", onAbort);
-        await client
-          .request("terminal/release", { sessionId, terminalId })
+      }
+    })();
+
+    return {
+      terminalId,
+      done,
+      async readOutput() {
+        if (released) return { output: "", truncated: false };
+        const res = await client
+          .request<TerminalOutputResponse>("terminal/output", { sessionId, terminalId })
           .catch(() => undefined);
+        return {
+          output: res?.output ?? "",
+          truncated: res?.truncated ?? false,
+        };
+      },
+      writeStdin() {
+        return {
+          ok: false,
+          reason: "ACP host terminal does not support programmatic stdin input",
+        };
+      },
+      async kill() {
+        if (!settled) {
+          await killRemote();
+        }
+      },
+      release: releaseRemote,
+    };
+  };
+
+  return {
+    start: startManaged,
+    async run(runOptions: ShellRunOptions): Promise<ShellResult> {
+      const handle = await startManaged(runOptions);
+      try {
+        return await handle.done;
+      } finally {
+        await handle.release?.();
       }
     },
   };

@@ -22,6 +22,7 @@ import {
 } from "./render-tools.ts";
 import { TODO_TOOL_NAME } from "../tools/todo.ts";
 import { APPLY_PATCH_TOOL_NAME } from "../tools/apply-patch.ts";
+import { MANAGE_TASK_TOOL_NAME } from "../tools/background-tasks.ts";
 
 let registered = false;
 
@@ -40,6 +41,7 @@ const DISPLAY_NAMES: readonly (readonly [string, string])[] = [
   ["edit_file", "Edit"],
   [APPLY_PATCH_TOOL_NAME, "Patch"],
   [TODO_TOOL_NAME, "Todo"],
+  [MANAGE_TASK_TOOL_NAME, "Task"],
 ];
 
 export function registerBuiltinToolRenderers(): void {

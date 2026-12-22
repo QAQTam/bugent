@@ -27,6 +27,7 @@ export type InjectionSource =
   | "handoff"
   | "review"
   | "agent"
+  | "task"
   | "system"
   | "snapshot";
 
@@ -106,7 +107,8 @@ export function toChatMessage(
     msg.injectionSource === "checkpoint" ||
     msg.injectionSource === "handoff" ||
     msg.injectionSource === "review" ||
-    msg.injectionSource === "agent";
+    msg.injectionSource === "agent" ||
+    msg.injectionSource === "task";
   const role: Role = extension ? (options.extensionRole ?? "developer") : msg.role;
   const out: ChatMessage = { role, parts: [...msg.parts] };
   if (msg.reasoning !== undefined) out.reasoning = msg.reasoning;

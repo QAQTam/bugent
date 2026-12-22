@@ -77,20 +77,19 @@ export function joinLines(lines: readonly string[], trailingNewline: boolean): s
   return lines.join("\n") + (trailingNewline ? "\n" : "");
 }
 
-function lcsOps(a: readonly string[], b: readonly string[], offset: number): PatchOp[] {
-  const n = a.length;
-  const m = b.length;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+/** 超过这个编辑距离（增删总行数）时退化为整段替换，避免极端全量重写耗费过多时间。 */
+export const MAX_PATCH_EDIT_LENGTH = 8_000;
 
-  for (let i = n - 1; i >= 0; i -= 1) {
-    for (let j = m - 1; j >= 0; j -= 1) {
-      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
-    }
-  }
+function diffArrayOps(
+  a: readonly string[],
+  b: readonly string[],
+  offset: number,
+): PatchOp[] | undefined {
+  const hunks = Bun.diff.arrays(a, b, { maxEditLength: MAX_PATCH_EDIT_LENGTH });
+  if (hunks === undefined) return undefined;
 
   const ops: PatchOp[] = [];
-  let i = 0;
-  let j = 0;
+  let cursor = offset;
   let pending: PatchOp | undefined;
 
   const flush = (): void => {
@@ -100,20 +99,18 @@ function lcsOps(a: readonly string[], b: readonly string[], offset: number): Pat
     pending = undefined;
   };
 
-  while (i < n || j < m) {
-    if (i < n && j < m && a[i] === b[j]) {
+  for (let h = 0; h < hunks.length; h += 1) {
+    const hunk = hunks[h]!;
+    if (hunk.removed) {
+      if (pending === undefined) pending = { at: cursor, remove: [], insert: [] };
+      pending.remove.push(...hunk.value);
+      cursor += hunk.value.length;
+    } else if (hunk.added) {
+      if (pending === undefined) pending = { at: cursor, remove: [], insert: [] };
+      pending.insert.push(...hunk.value);
+    } else {
       flush();
-      i += 1;
-      j += 1;
-      continue;
-    }
-    if (pending === undefined) pending = { at: offset + i, remove: [], insert: [] };
-    if (j < m && (i >= n || dp[i]![j + 1]! >= dp[i + 1]![j]!)) {
-      pending.insert.push(b[j]!);
-      j += 1;
-    } else if (i < n) {
-      pending.remove.push(a[i]!);
-      i += 1;
+      cursor += hunk.value.length;
     }
   }
   flush();
@@ -142,9 +139,9 @@ export function diffPatch(before: string, after: string): WorkspacePatch {
     return { ops: [], beforeTrailingNewline, afterTrailingNewline };
   }
 
-  // 超长中间段退化为整体替换：仍然正确，只是 patch 不一定最小。
-  const maxLcsCells = 250_000;
-  if (middleA.length * middleB.length > maxLcsCells) {
+  const ops = diffArrayOps(middleA, middleB, start);
+  if (ops === undefined) {
+    // 变更规模超大时退化为整体替换：仍然正确可逆，只是 patch 不一定最小。
     return {
       ops: [{ at: start, remove: middleA, insert: middleB }],
       beforeTrailingNewline,
@@ -153,7 +150,7 @@ export function diffPatch(before: string, after: string): WorkspacePatch {
   }
 
   return {
-    ops: lcsOps(middleA, middleB, start),
+    ops,
     beforeTrailingNewline,
     afterTrailingNewline,
   };

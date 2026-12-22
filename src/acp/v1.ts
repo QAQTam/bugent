@@ -80,7 +80,7 @@ interface V1SessionEntry {
   lastUsedTokens: number | undefined;
   pendingExecCalls: string[];
   terminalIds: Map<string, string>;
-  onTerminalCreated: ((terminalId: string) => void) | undefined;
+  onTerminalCreated: ((terminalId: string, callId?: string) => void) | undefined;
   abort: AbortController | undefined;
   running: Promise<StopReason> | undefined;
   client: AgentContext | undefined;
@@ -284,13 +284,14 @@ export function createBugentAcpV1Agent(options: BugentAcpOptions): AgentApp {
           { optionId: rejectOnceId, name: "Reject", kind: "reject_once" as const },
         ];
 
+    const toolCallId = request.toolCallId ?? `perm-${Date.now()}`;
     try {
       const response = await client.request<RequestPermissionResponse>(
         "session/request_permission",
         {
           sessionId: entry.runtime.session.id,
           toolCall: {
-            toolCallId: `perm-${Date.now()}`,
+            toolCallId,
             title: request.resource ? `${request.tool}: ${request.resource}` : request.tool,
             kind: toolKindFor(request.tool) as ToolKind,
             status: "pending",
@@ -342,8 +343,8 @@ export function createBugentAcpV1Agent(options: BugentAcpOptions): AgentApp {
     const runner = createAcpTerminalRunner({
       ...hostContext,
       fallback: fallbackRunner,
-      onTerminalCreated: (terminalId) => {
-        entry.onTerminalCreated?.(terminalId);
+      onTerminalCreated: (terminalId, callId) => {
+        entry.onTerminalCreated?.(terminalId, callId);
       },
     });
     return createSessionRuntime({
@@ -832,8 +833,14 @@ export function createBugentAcpV1Agent(options: BugentAcpOptions): AgentApp {
           .catch(() => undefined);
       };
 
-      entry.onTerminalCreated = (terminalId) => {
-        const toolCallId = entry.pendingExecCalls.shift();
+      entry.onTerminalCreated = (terminalId, callId) => {
+        let toolCallId = callId;
+        if (toolCallId !== undefined) {
+          const idx = entry.pendingExecCalls.indexOf(toolCallId);
+          if (idx >= 0) entry.pendingExecCalls.splice(idx, 1);
+        } else {
+          toolCallId = entry.pendingExecCalls.shift();
+        }
         if (toolCallId === undefined) return;
         entry.terminalIds.set(toolCallId, terminalId);
         emit({

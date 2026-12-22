@@ -6,6 +6,10 @@
  */
 
 import { createBashTool, createShellRunner, resolveShell, type ShellRunner } from "./bash.ts";
+import {
+  createManageTaskTool,
+  type BackgroundTaskManager,
+} from "./background-tasks.ts";
 import { sep } from "node:path";
 import {
   createEditFileTool,
@@ -45,6 +49,8 @@ export interface DefaultToolsOptions {
   goalController?: GoalController;
   /** 可选的子代理控制面；由 session runtime 注入 transport 与父身份。 */
   agentTools?: AgentToolsOptions;
+  /** 可选的后台 exec 任务管理器；传入时启用 `exec` 后台模式并注册 `manage_task`。 */
+  backgroundTasks?: BackgroundTaskManager;
 }
 
 export interface ToolsSetup {
@@ -158,8 +164,15 @@ export function createDefaultTools(options: DefaultToolsOptions = {}): ToolsSetu
       authorizeBeforeRun: !approvesAll,
       // 没有内核沙箱时，"漏判≠放行"的前提消失 —— 退到逐条询问兜底。
       requireApprovalEveryRun: bashNeedsPerRunApproval,
+      ...(options.backgroundTasks !== undefined
+        ? { backgroundTasks: options.backgroundTasks }
+        : {}),
     }),
   );
+
+  if (options.backgroundTasks !== undefined) {
+    registry.register(createManageTaskTool(options.backgroundTasks));
+  }
 
   // shell 解析的说明（缺 bash 时给出装什么、或 BUGENT_SHELL 指到哪）拼进沙箱说明，
   // 免得用户只看到每条命令都 ENOENT

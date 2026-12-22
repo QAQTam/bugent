@@ -128,6 +128,7 @@ export function toolKindFor(name: string, args?: unknown): SharedToolKind {
     }
     case "exec":
     case "bash":
+    case "manage_task":
       return "execute";
     case "todo_write":
       return "think";
@@ -193,6 +194,15 @@ export function toolTitleFor(name: string, args: unknown, cwd: string): string {
       return command !== undefined && command.trim().length > 0
         ? `Run ${truncateSingleLine(command, 80)}`
         : "Run command";
+    }
+    case "manage_task": {
+      const action = typeof record?.action === "string" ? record.action : "list";
+      const taskId = typeof record?.taskId === "string" ? record.taskId : undefined;
+      if (action === "list") return "List background tasks";
+      if (action === "status") return taskId ? `Task status ${taskId}` : "Task status";
+      if (action === "send_input") return taskId ? `Send input to ${taskId}` : "Send task input";
+      if (action === "kill") return taskId ? `Kill task ${taskId}` : "Kill task";
+      return "Manage background task";
     }
     case "apply_patch": {
       const paths = patchPathsFor(args);

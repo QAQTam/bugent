@@ -4,12 +4,13 @@
  * 用途：write_file / edit_file 之后给出一份变更视图 ——
  * 既让模型能自我核对，也让用户在 TUI 里看清改了什么。
  *
- * 实现是朴素的 LCS 动态规划，所以有行数上限保护：
- * 超大文件直接退化成"行数摘要"，绝不为了好看把内存打爆。
+ * 底层走原生 `Bun.diff.arrays` 并按 `maxEditLength` 限流：
+ * 大文件只改几行时照常出精确行级 diff，只有实际增删规模超大时才退化成
+ * "行数摘要"，避免巨型 diff 刷爆输出与上下文。
  */
 
-/** 超过这个行数就不做逐行 diff（DP 表是 O(n*m) 的）。 */
-export const MAX_DIFF_LINES = 800;
+/** 增删总行数超过此编辑距离时不做逐行 diff，退化成行数摘要。 */
+export const MAX_DIFF_EDIT_LENGTH = 800;
 
 /** 变更点上下保留的上下文行数。 */
 export const DIFF_CONTEXT = 3;
@@ -32,15 +33,17 @@ export function diffLines(before: string, after: string): DiffLine[] {
   const a = before.split("\n");
   const b = after.split("\n");
 
-  if (a.length > MAX_DIFF_LINES || b.length > MAX_DIFF_LINES) {
+  const hunks = Bun.diff.arrays(a, b, { maxEditLength: MAX_DIFF_EDIT_LENGTH });
+  if (hunks === undefined) {
     // 退化摘要没有对应的真实行，两边行号都留空
     return [
-      { kind: "-", text: `(original has ${a.length} lines; over ${MAX_DIFF_LINES}, so no line-by-line diff)` },
+      {
+        kind: "-",
+        text: `(original has ${a.length} lines; diff exceeds ${MAX_DIFF_EDIT_LENGTH} changed lines, so no line-by-line diff)`,
+      },
       { kind: "+", text: `(新内容 ${b.length} 行)` },
     ];
   }
-
-  const hunks = Bun.diff.arrays(a, b);
   const out: DiffLine[] = [];
   let beforeLine = 1;
   let afterLine = 1;

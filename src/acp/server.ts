@@ -184,6 +184,24 @@ export function createBugentAcpAgent(options: BugentAcpOptions): AgentApp {
           sessionId: entry.runtime.session.id,
           title,
           description: request.summary,
+          ...(request.toolCallId !== undefined
+            ? {
+                subject: {
+                  type: "tool_call" as const,
+                  toolCall: {
+                    toolCallId: request.toolCallId,
+                    title: request.resource ? `${request.tool}: ${request.resource}` : request.tool,
+                    kind: toolKindFor(request.tool) as ToolKind,
+                    status: "pending" as const,
+                    rawInput: {
+                      tool: request.tool,
+                      resource: request.resource,
+                      summary: request.summary,
+                    },
+                  },
+                },
+              }
+            : {}),
           options: offered,
         },
         entry.abort !== undefined

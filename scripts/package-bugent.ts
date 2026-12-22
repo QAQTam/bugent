@@ -119,8 +119,10 @@ for (const asset of assetPaths) {
 // 变成 `bugent.exe.exe`。编完再按实际落盘的名字归一。
 //
 // `--aot` 或 `BUGENT_AOT=1` 启用 Bun 1.5+ AOT 机器码编译（需要目标平台本地构建）。
+// `--trim` 或 `BUGENT_TRIM=1` 启用实验性运行时裁剪（移除未调用的 Bun/Node API）。
 // 项目配置已收敛为纯 TOML，不再需要 `--aot-allow-code-from-disk`。
 const useAot = process.argv.includes("--aot") || process.env.BUGENT_AOT === "1";
+const useTrim = process.argv.includes("--trim") || process.env.BUGENT_TRIM === "1";
 const compileTarget = join(packageRoot, "bugent");
 run([
   process.execPath,
@@ -128,6 +130,7 @@ run([
   join(repoRoot, "src", "index.ts"),
   "--compile",
   ...(useAot ? ["--aot"] : []),
+  ...(useTrim ? ["--trim"] : []),
   `--compile-executable-path=${process.execPath}`,
   "--minify",
   `--outfile=${compileTarget}`,
@@ -157,6 +160,7 @@ await writeFile(
       executable: plan.binaryName,
       sha256: binarySha256,
       aot: useAot,
+      trim: useTrim,
       buildRuntime: {
         executable: buildRuntime,
         version: run([buildRuntime, "--version"]).stdout.trim(),
@@ -173,7 +177,28 @@ await writeFile(
 
 const verification = await verifyPackage();
 await mkdir(outputRoot, { recursive: true });
-run(["tar", "-czf", archivePath, "-C", staging, artifactName]);
+await Bun.Archive.write(
+  archivePath,
+  {
+    [`${artifactName}/${plan.binaryName}`]: {
+      data: Bun.file(binaryPath),
+      mode: 0o755,
+    },
+    [`${artifactName}/VERSION`]: {
+      data: Bun.file(join(packageRoot, "VERSION")),
+      mode: 0o644,
+    },
+    [`${artifactName}/README.txt`]: {
+      data: Bun.file(join(packageRoot, "README.txt")),
+      mode: 0o644,
+    },
+    [`${artifactName}/manifest.json`]: {
+      data: Bun.file(join(packageRoot, "manifest.json")),
+      mode: 0o644,
+    },
+  },
+  { compress: "gzip" },
+);
 const archiveSha256 = await sha256(archivePath);
 await writeFile(`${archivePath}.sha256`, `${archiveSha256}  ${basename(archivePath)}\n`, "utf8");
 

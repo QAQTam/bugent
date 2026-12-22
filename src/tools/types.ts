@@ -218,6 +218,7 @@ export function describeCall(tool: Tool, call: ToolCall, ctx?: ToolCtx): Permiss
     tool: tool.name,
     resource: described.resource,
     summary: described.summary,
+    ...(call.id.length > 0 ? { toolCallId: call.id } : {}),
     // requires 必须带上。进程内工具没有内核兜底，档位能力全靠闸门来执行 ——
     // 漏掉它，gate 里那段 defaultApproves 检查就永远不会触发，read-only 档位
     // 对 write_file / edit_file / apply_patch 形同虚设（实测能直接写盘）。

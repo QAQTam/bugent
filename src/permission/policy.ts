@@ -42,6 +42,8 @@ export interface PermissionRequest {
   resource: string;
   /** 给用户看的一句话描述。 */
   summary: string;
+  /** 关联的工具调用 id（供 ACP `session/request_permission` 挂载到对应 tool_call 卡片）。 */
+  toolCallId?: string;
   /**
    * 这件事需要档位提供什么能力（写工作区 / 联网）。
    *

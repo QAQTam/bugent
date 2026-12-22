@@ -1,2 +1,5 @@
+[run]
+noOrphans = true
+
 [test]
 root = "tests"

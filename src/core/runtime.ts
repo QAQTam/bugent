@@ -13,6 +13,7 @@ import type { SandboxMode } from "../permission/mode.ts";
 import type { AuthorizationOutcome } from "../permission/authorization.ts";
 import type { ToolRegistry } from "../tools/types.ts";
 import type { ShellRunner } from "../tools/bash.ts";
+import { BackgroundTaskManager } from "../tools/background-tasks.ts";
 import type { TextFileIO } from "../tools/files.ts";
 import type { AuditTrail } from "../store/audit.ts";
 import type { ModelClient } from "../provider/types.ts";
@@ -47,6 +48,7 @@ export class SessionRuntime {
   readonly skillTools: readonly string[];
   readonly skillStatus: SkillStatus | undefined;
   readonly goalController: GoalController | undefined;
+  readonly backgroundTasks: BackgroundTaskManager;
   #dispose: (() => void) | undefined;
   #disposed = false;
 
@@ -62,6 +64,7 @@ export class SessionRuntime {
     skillTools?: readonly string[];
     skillStatus?: SkillStatus;
     goalController?: GoalController;
+    backgroundTasks: BackgroundTaskManager;
     dispose?: () => void;
   }) {
     this.id = options.session.id;
@@ -76,6 +79,7 @@ export class SessionRuntime {
     this.skillTools = options.skillTools ?? [];
     this.skillStatus = options.skillStatus;
     this.goalController = options.goalController;
+    this.backgroundTasks = options.backgroundTasks;
     this.#dispose = options.dispose;
   }
 
@@ -268,6 +272,11 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     "agent.spawn",
   ];
   let audit: Audit | undefined;
+  const backgroundTasks = new BackgroundTaskManager({
+    onComplete: (_task, notification) => {
+      session.enqueueInjection(notification, "task");
+    },
+  });
 
   const setup = createDefaultTools({
     mode,
@@ -277,6 +286,7 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
     ...(options.fileIO !== undefined ? { fileIO: options.fileIO } : {}),
     ...(options.runner !== undefined ? { runner: options.runner } : {}),
     ...(goalController !== undefined ? { goalController } : {}),
+    backgroundTasks,
     agentTools: {
       transport: agentTransport,
       parent: {
@@ -353,7 +363,9 @@ export function createSessionRuntime(options: CreateSessionRuntimeOptions): Sess
       ? { skillStatus: options.skillManager.status() }
       : {}),
     ...(goalController !== undefined ? { goalController } : {}),
+    backgroundTasks,
     dispose: () => {
+      void backgroundTasks.dispose();
       void agentTransport.dispose();
       options.mcpManager?.detach(setup.registry);
       options.skillManager?.detach(setup.registry);

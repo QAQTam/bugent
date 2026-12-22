@@ -18,6 +18,7 @@ import { statSync } from "node:fs";
 import type { BashPresentation, ToolOutputSegment } from "../core/presentation.ts";
 import type { ResourceClaim } from "./locks.ts";
 import type { Tool, ToolCtx } from "./types.ts";
+import type { BackgroundTaskManager } from "./background-tasks.ts";
 import { createOutputSpool, type OutputSpool, type OutputStreamName } from "./spill.ts";
 import { sanitizeEnv } from "../sandbox/env.ts";
 import {
@@ -57,6 +58,12 @@ export interface ShellRunOptions {
   timeoutMs: number;
   maxOutputBytes: number;
   signal: AbortSignal;
+  /** 可选：工具调用 id，供 ACP 宿主终端关联到对应 tool_call 卡片。 */
+  callId?: string;
+  /** 可选：为后台交互式输入打开 stdin 管道；默认关闭（"ignore"）。 */
+  openStdin?: boolean;
+  /** 可选：长驻 daemon 模式，不施加默认命令超时限制。 */
+  noTimeout?: boolean;
   /** per-call 指定的 shell；缺省用 runner 构造时的默认解析。 */
   shell?: ShellResolution;
   /** 流式回调：边跑边把输出推给 UI（不参与最终结果）。 */
@@ -134,9 +141,35 @@ export interface ShellResult {
   resourceUsage?: Bun.ResourceUsage;
 }
 
-/** 执行层抽象：默认是本地子进程，Phase 6 会换成 bwrap 沙箱版本。 */
+/**
+ * 受控子进程句柄：供前台限时等待后平滑转后台，以及 `manage_task` 管理生命周期。
+ *
+ * 本地/bwrap 子进程与 ACP 宿主终端（如 Zed `terminal/*`）共用同一契约，
+ * 让调用方无需区分执行后端即可统一查询状态、读取最新输出、终止并释放资源。
+ */
+export interface ManagedShellProcess {
+  readonly pid?: number;
+  /** ACP 宿主终端 id（如 Zed `terminal/create` 返回值）；本地进程为 undefined。 */
+  readonly terminalId?: string;
+  /** 进程退出后 resolve 为完整执行结果。 */
+  readonly done: Promise<ShellResult>;
+  /** 读取当前已产生的最新输出（本地返回内存尾部，ACP 按需请求 `terminal/output`）。 */
+  readOutput(): Promise<{ output: string; truncated: boolean }>;
+  /** 向运行中进程写入 stdin；不支持的后端（如 ACP terminal/*）返回明确原因。 */
+  writeStdin?(data: string): { ok: true } | { ok: false; reason: string };
+  /** 终止运行中的进程（幂等）。 */
+  kill(signal?: "SIGTERM" | "SIGKILL"): Promise<void> | void;
+  /** 释放底层资源（如 ACP `terminal/release`；幂等）。 */
+  release?(): Promise<void> | void;
+}
+
+/** 执行层抽象：默认是本地子进程，Phase 6 会换成 bwrap 沙箱版本，ACP 走宿主 terminal/*。 */
 export interface ShellRunner {
   run(options: ShellRunOptions): Promise<ShellResult>;
+  /**
+   * 可选：以受控句柄启动命令（不等待退出），供后台任务管理器接管生命周期。
+   */
+  start?(options: ShellRunOptions): Promise<ManagedShellProcess>;
 }
 
 interface CappedText {
@@ -476,90 +509,127 @@ export interface ProcessRunnerOptions {
  * 沙箱（Phase 6）就是换一个 ArgvBuilder —— 前面加上 bwrap 参数而已，
  * 超时、中断、输出截断这些逻辑完全复用。
  */
+/** 后台运行期内存里保留的实时尾部输出字符上限（完整输出走 OutputSpool 落盘）。 */
+const LIVE_TAIL_MAX_CHARS = 16 * 1024;
+
+function appendTail(current: string, chunk: string): { text: string; truncated: boolean } {
+  if (chunk.length === 0) return { text: current, truncated: false };
+  const combined = current + chunk;
+  if (combined.length <= LIVE_TAIL_MAX_CHARS) {
+    return { text: combined, truncated: false };
+  }
+  return { text: combined.slice(-LIVE_TAIL_MAX_CHARS), truncated: true };
+}
+
 export function createProcessRunner(
   buildArgv: ArgvBuilder,
   runnerOptions: ProcessRunnerOptions = {},
 ): ShellRunner {
   const filter = runnerOptions.filterEnv !== false;
 
-  return {
-    async run(options: ShellRunOptions): Promise<ShellResult> {
-      const startedAt = Bun.nanoseconds();
-      const argv = buildArgv(options);
+  const resolveEnv = (options: ShellRunOptions): Record<string, string | undefined> =>
+    filter
+      ? sanitizeEnv(process.env, {
+          ...(runnerOptions.passEnv !== undefined ? { allow: runnerOptions.passEnv } : {}),
+          ...(options.env !== undefined ? { extra: options.env } : {}),
+        }).env
+      : { ...process.env, ...(options.env ?? {}) };
 
-      // 环境变量过滤：默认只放行白名单里的，其余一律剔除。
-      // 不做这一步的话，`curl $OPENAI_API_KEY` 就能把 key 带出沙箱。
-      const env = filter
-        ? sanitizeEnv(process.env, {
-            ...(runnerOptions.passEnv !== undefined ? { allow: runnerOptions.passEnv } : {}),
-            ...(options.env !== undefined ? { extra: options.env } : {}),
-          }).env
-        : { ...process.env, ...(options.env ?? {}) };
+  const startManaged = async (options: ShellRunOptions): Promise<ManagedShellProcess> => {
+    const startedAt = Bun.nanoseconds();
+    const argv = buildArgv(options);
+    const env = resolveEnv(options);
 
-      // 已取消的 signal 不应再启动进程；Bun.spawn 对已 abort 的 signal
-      // 会直接抛错，这里显式返回统一的 aborted 结果。
-      if (options.signal.aborted) {
-        return {
-          stdout: "",
-          stderr: "",
-          exitCode: null,
-          timedOut: false,
-          aborted: true,
-          truncated: false,
-          durationMs: 0,
-          signalCode: null,
-        };
-      }
-
-      let exitSignalCode: string | number | null = null;
-      const proc = Bun.spawn(argv, {
-        cwd: options.cwd,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        env,
-        // 超时与外部取消都交给 Bun：统一用 SIGKILL，避免 shell 捕获信号后
-        // 继续留下子进程。读取/落盘失败时仍由下面 catch 兜底 kill。
-        timeout: options.timeoutMs,
-        killSignal: "SIGKILL",
-        signal: options.signal,
-        onExit: (_proc, _exitCode, signalCode) => {
-          exitSignalCode = signalCode;
-        },
-      });
-
-      let timedOut = false;
-      let aborted = false;
-      // Bun 自己负责 kill；这个 timer 只记录“确实触发了 timeout”，
-      // 不能靠 proc.killed 判断（正常退出时它也可能为 true）。
-      const timer = setTimeout(() => {
-        timedOut = true;
-      }, options.timeoutMs);
-
-      const onAbort = (): void => {
-        aborted = true;
+    // 已取消的 signal 不应再启动进程；Bun.spawn 对已 abort 的 signal
+    // 会直接抛错，这里显式返回统一的 aborted 句柄。
+    if (options.signal.aborted) {
+      const abortedResult: ShellResult = {
+        stdout: "",
+        stderr: "",
+        exitCode: null,
+        timedOut: false,
+        aborted: true,
+        truncated: false,
+        durationMs: 0,
+        signalCode: null,
       };
-      options.signal.addEventListener("abort", onAbort, { once: true });
-      if (options.signal.aborted) aborted = true;
+      return {
+        done: Promise.resolve(abortedResult),
+        async readOutput() {
+          return { output: "", truncated: false };
+        },
+        writeStdin() {
+          return { ok: false, reason: "process was aborted before start" };
+        },
+        kill() {},
+      };
+    }
 
+    let exitSignalCode: string | number | null = null;
+    const openStdin = options.openStdin === true;
+    const proc = Bun.spawn(argv, {
+      cwd: options.cwd,
+      stdin: openStdin ? "pipe" : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+      // 超时与外部取消都交给 Bun：统一用 SIGKILL，避免 shell 捕获信号后
+      // 继续留下子进程。长驻 daemon（noTimeout）豁免默认超时。
+      ...(options.noTimeout === true ? {} : { timeout: options.timeoutMs }),
+      killSignal: "SIGKILL",
+      signal: options.signal,
+      onExit: (_proc, _exitCode, signalCode) => {
+        exitSignalCode = signalCode;
+      },
+    });
+
+    const stdinSink = openStdin ? (proc.stdin as Bun.FileSink | undefined) : undefined;
+    let timedOut = false;
+    let aborted = false;
+    let exited = false;
+    let liveTail = "";
+    let liveTailTruncated = false;
+
+    const timer =
+      options.noTimeout === true
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+          }, options.timeoutMs);
+
+    const onAbort = (): void => {
+      aborted = true;
+    };
+    options.signal.addEventListener("abort", onAbort, { once: true });
+    if (options.signal.aborted) aborted = true;
+
+    const onChunk = (text: string, stream: "stdout" | "stderr"): void => {
+      const next = appendTail(liveTail, text);
+      liveTail = next.text;
+      if (next.truncated) liveTailTruncated = true;
+      options.onProgress?.(text, stream);
+    };
+
+    const done = (async (): Promise<ShellResult> => {
       try {
         const [stdout, stderr] = await Promise.all([
           readCapped(
             proc.stdout as ReadableStream<Uint8Array>,
             options.maxOutputBytes,
             "stdout",
-            options.onProgress,
+            onChunk,
             options.onOutputChunk,
           ),
           readCapped(
             proc.stderr as ReadableStream<Uint8Array>,
             options.maxOutputBytes,
             "stderr",
-            options.onProgress,
+            onChunk,
             options.onOutputChunk,
           ),
         ]);
         const exitCode = await proc.exited;
+        exited = true;
 
         // resourceUsage 在 exited 之后偶尔要等一个事件循环拍才可见。
         let resourceUsage = proc.resourceUsage();
@@ -580,13 +650,66 @@ export function createProcessRunner(
           ...(resourceUsage !== undefined ? { resourceUsage } : {}),
         };
       } catch (error) {
+        exited = true;
         // 读取/落盘失败时不能让子进程继续跑并占着管道。
-        proc.kill("SIGKILL");
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
         throw error;
       } finally {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         options.signal.removeEventListener("abort", onAbort);
+        try {
+          stdinSink?.end();
+        } catch {
+          // ignore
+        }
       }
+    })();
+
+    return {
+      pid: proc.pid,
+      done,
+      async readOutput() {
+        return { output: liveTail, truncated: liveTailTruncated };
+      },
+      writeStdin(data: string) {
+        if (exited) return { ok: false, reason: "process has already exited" };
+        if (stdinSink === undefined) return { ok: false, reason: "stdin pipe is not enabled" };
+        try {
+          stdinSink.write(data);
+          void stdinSink.flush();
+          return { ok: true };
+        } catch (error) {
+          return {
+            ok: false,
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+      kill(sig: "SIGTERM" | "SIGKILL" = "SIGKILL") {
+        if (exited) return;
+        try {
+          stdinSink?.end();
+        } catch {
+          // ignore
+        }
+        try {
+          proc.kill(sig);
+        } catch {
+          // ignore
+        }
+      },
+    };
+  };
+
+  return {
+    start: startManaged,
+    async run(options: ShellRunOptions): Promise<ShellResult> {
+      const handle = await startManaged(options);
+      return handle.done;
     },
   };
 }
@@ -614,6 +737,12 @@ export interface ExecInput {
   /** 可选：shell 名（bash/zsh/sh/pwsh/powershell/cmd）或可执行文件路径。 */
   shell?: unknown;
   timeoutMs?: unknown;
+  /** 可选：设为 true 立即转入后台运行并返回 taskId（不阻塞等待退出）。 */
+  background?: unknown;
+  /** 可选：前台最多等待多少毫秒，超时仍未结束则平滑转后台而非强杀。 */
+  waitMs?: unknown;
+  /** 可选：标记为长驻守护进程（如 dev server），豁免默认命令超时。 */
+  isDaemon?: unknown;
 }
 
 /** 兼容别名：改名前的接口/参数名仍然可用。 */
@@ -627,6 +756,21 @@ export const EXEC_PARAMETERS: JSONSchema = {
     timeoutMs: {
       type: "number",
       description: `Timeout in milliseconds. Defaults to ${DEFAULT_TIMEOUT_MS}, maximum ${MAX_TIMEOUT_MS}.`,
+    },
+    background: {
+      type: "boolean",
+      description:
+        "If true, start the command in the background immediately and return a taskId. You will be notified when it exits; use manage_task to inspect, send stdin, or kill it.",
+    },
+    waitMs: {
+      type: "number",
+      description:
+        "Optional foreground wait window in milliseconds. If the command finishes in time, returns normal output; otherwise transitions it to a background task and returns its taskId.",
+    },
+    isDaemon: {
+      type: "boolean",
+      description:
+        "Set to true for long-running background processes (e.g. dev servers, watchers) that should not be killed by the default timeout.",
     },
   },
   required: ["command"],
@@ -785,6 +929,8 @@ export interface BashToolOptions {
    * 一切）不受影响 —— 那是用户主动选的。
    */
   requireApprovalEveryRun?: boolean;
+  /** 可选：后台任务管理器；传入后 `exec` 支持 `background` / `waitMs` / `isDaemon`。 */
+  backgroundTasks?: BackgroundTaskManager;
 }
 
 function firstLines(text: string, count: number): string {
@@ -1086,6 +1232,24 @@ export function createBashTool(
         timeoutMs = Math.min(input.timeoutMs, MAX_TIMEOUT_MS);
       }
 
+      if (input.background !== undefined && typeof input.background !== "boolean") {
+        throw new Error("exec: `background` must be a boolean");
+      }
+      if (input.isDaemon !== undefined && typeof input.isDaemon !== "boolean") {
+        throw new Error("exec: `isDaemon` must be a boolean");
+      }
+      let waitMs: number | undefined;
+      if (input.waitMs !== undefined) {
+        if (typeof input.waitMs !== "number" || !Number.isFinite(input.waitMs) || input.waitMs < 0) {
+          throw new Error("exec: `waitMs` must be a non-negative number");
+        }
+        waitMs = Math.min(input.waitMs, MAX_TIMEOUT_MS);
+      }
+
+      const background = input.background === true;
+      const isDaemon = input.isDaemon === true;
+      const wantBackgroundMode = background || waitMs !== undefined || isDaemon;
+
       const runOnce = async (grant: RunGrant = {}): Promise<{ result: ShellResult; spool: OutputSpool }> => {
         const spool = await createOutputSpool(ctx.sessionId, ctx.callId);
         try {
@@ -1095,6 +1259,7 @@ export function createBashTool(
             timeoutMs,
             maxOutputBytes,
             signal: ctx.signal,
+            callId: ctx.callId,
             ...(shellOverride !== undefined ? { shell: shellOverride } : {}),
             ...(ctx.onProgress !== undefined ? { onProgress: ctx.onProgress } : {}),
             onOutputChunk: (stream, chunk) => spool.write(stream, chunk),
@@ -1117,6 +1282,100 @@ export function createBashTool(
       });
       if (auth.refused !== undefined) return refusalText(auth.refused, command);
       let grant: RunGrant = auth.grant;
+
+      // 后台 / 限时等待转后台模式：沿用同一条授权链，完成后平滑移交 BackgroundTaskManager。
+      if (wantBackgroundMode) {
+        const manager = options.backgroundTasks;
+        if (manager === undefined || runner.start === undefined) {
+          throw new Error("exec: background execution is not supported in this runtime");
+        }
+
+        const writeSnapshot = snapshotWorkspaceWrites(auth.scan, ctx.cwd);
+        const spool = await createOutputSpool(ctx.sessionId, ctx.callId);
+        const taskAbort = new AbortController();
+        // 只在前台等待窗口内跟随当前 turn 的 ctx.signal；一旦移交后台，生命周期改由
+        // BackgroundTaskManager 独立托管，避免取消聊天轮次误杀后台 dev server。
+        const forwardAbort = (): void => taskAbort.abort(ctx.signal.reason);
+        if (ctx.signal.aborted) {
+          taskAbort.abort(ctx.signal.reason);
+        } else {
+          ctx.signal.addEventListener("abort", forwardAbort, { once: true });
+        }
+
+        let handle: ManagedShellProcess;
+        try {
+          handle = await runner.start({
+            command,
+            cwd: ctx.cwd,
+            timeoutMs,
+            maxOutputBytes,
+            signal: taskAbort.signal,
+            callId: ctx.callId,
+            openStdin: true,
+            noTimeout: isDaemon,
+            ...(shellOverride !== undefined ? { shell: shellOverride } : {}),
+            ...(ctx.onProgress !== undefined ? { onProgress: ctx.onProgress } : {}),
+            onOutputChunk: (stream, chunk) => spool.write(stream, chunk),
+            ...(grant.allowNetwork === true ? { allowNetwork: true } : {}),
+            ...(grant.writablePaths !== undefined ? { writablePaths: grant.writablePaths } : {}),
+          });
+        } catch (error) {
+          ctx.signal.removeEventListener("abort", forwardAbort);
+          await spool.discard();
+          throw error;
+        }
+
+        const waitBudgetMs = background ? 0 : (waitMs ?? 0);
+        const outcome = await Promise.race([
+          handle.done.then((result) => ({ kind: "done" as const, result })),
+          (waitBudgetMs > 0 ? Bun.sleep(waitBudgetMs) : Promise.resolve()).then(() => ({
+            kind: "background" as const,
+          })),
+        ]);
+        ctx.signal.removeEventListener("abort", forwardAbort);
+
+        if (outcome.kind === "done") {
+          await Promise.resolve(handle.release?.()).catch(() => undefined);
+          if (ctx.onWorkspaceChange !== undefined) {
+            for (const edit of workspaceEditsFromSnapshot(writeSnapshot)) {
+              ctx.onWorkspaceChange(edit);
+            }
+          }
+          ctx.onPresentation?.(
+            buildBashPresentation(command, outcome.result, timeoutMs, maxOutputBytes),
+          );
+          return clampForModel(
+            formatResult(outcome.result, timeoutMs, maxOutputBytes),
+            spool,
+            outcome.result.truncated,
+          );
+        }
+
+        const task = manager.adopt({
+          command,
+          cwd: ctx.cwd,
+          isDaemon,
+          handle,
+          abortController: taskAbort,
+          spool,
+        });
+        const live = await handle.readOutput().catch(() => ({ output: "", truncated: false }));
+        const preview =
+          live.output.length > 1_000 ? live.output.slice(-1_000) : live.output;
+        const meta: string[] = [];
+        if (task.pid !== undefined) meta.push(`pid=${task.pid}`);
+        if (task.terminalId !== undefined) meta.push(`terminal=${task.terminalId}`);
+        if (isDaemon) meta.push("daemon");
+        const metaText = meta.length > 0 ? ` (${meta.join(", ")})` : "";
+        const lines: string[] = [
+          `Started background task ${task.id}${metaText}.`,
+          "It will keep running in the background and notify you automatically when it exits (no need to poll). Use `manage_task` to check status, send stdin input, or kill it.",
+        ];
+        if (preview.trim().length > 0) {
+          lines.push("--- output so far ---", preview.trimEnd());
+        }
+        return lines.join("\n");
+      }
 
       // bash 写工作区的 undo 记账（原 P0）：授权链已算完 scan，这里对工作区内
       // 的写目标做执行前快照；执行后（含联网重跑的拒绝路径 —— 首跑可能已经

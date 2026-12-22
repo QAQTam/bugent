@@ -276,26 +276,31 @@ describe("校准 5（P3-1）glob 匹配换行", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 10 · P3-5 macOS keychain delete 带 account 维度                       */
+/* 10 · P3-5 keychain delete 按 (sessionId, providerId) 维度删除        */
 /* ------------------------------------------------------------------ */
 
 describe("校准 10（P3-5）keychain delete 按 (sessionId, providerId) 删", () => {
-  test("darwin delete 的 argv 必须带 -a account", async () => {
-    const calls: string[][] = [];
-    const store = new KeychainCredentialStore("darwin", async (argv) => {
-      calls.push([...argv]);
-      return { exitCode: 0, stdout: "", stderr: "" };
+  test("secrets delete/get 必须同时传 service 与 sessionId:providerId", async () => {
+    const ops: Array<{ op: "get" | "set" | "delete"; service: string; name: string }> = [];
+    const store = new KeychainCredentialStore({
+      async get({ service, name }) {
+        ops.push({ op: "get", service, name });
+        return null;
+      },
+      async set({ service, name }) {
+        ops.push({ op: "set", service, name });
+      },
+      async delete({ service, name }) {
+        ops.push({ op: "delete", service, name });
+        return true;
+      },
     });
     await store.delete("s1", "openai");
-    const deleteArgv = calls[0]!;
-    expect(deleteArgv.slice(0, 3)).toEqual(["security", "delete-generic-password", "-s"]);
-    const accountFlag = deleteArgv.indexOf("-a");
-    expect(accountFlag).toBeGreaterThan(-1);
-    // 按 (sessionId, providerId) 二元组全维度匹配 —— 漏掉 -a 会误删同 service 的其它条目
-    expect(deleteArgv[accountFlag + 1]).toBe("s1:openai");
+    // 按 (sessionId, providerId) 二元组全维度匹配 —— 漏掉 name 会误删同 service 的其它条目
+    expect(ops[0]).toEqual({ op: "delete", service: "bugent", name: "s1:openai" });
 
     await store.get("s2", "openai");
-    expect(calls[1]!.join(" ")).toContain("-a s2:openai");
+    expect(ops[1]).toEqual({ op: "get", service: "bugent", name: "s2:openai" });
   });
 });
 

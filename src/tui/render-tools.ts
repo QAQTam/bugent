@@ -16,7 +16,7 @@ import { truncateAnsi, visibleWidth } from "./core/ansi.ts";
 import { COLOR } from "./core/theme.ts";
 import { toolDisplayName, type ToolItem } from "./renderers.ts";
 import type { BashPresentation, ToolOutputSegment } from "../core/presentation.ts";
-import { parseDiffLine, parseDiffStat, type DiffStat } from "../tools/diff.ts";
+import { parseDiffLine, parseDiffStat, type DiffBodyLine, type DiffStat } from "../tools/diff.ts";
 import { jsonStringField } from "../core/partial-json.ts";
 import { parsePatch } from "../patch/parser.ts";
 import { patchProgress } from "../patch/streaming-progress.ts";
@@ -466,6 +466,104 @@ export function renderReadFileTool(item: ToolItem, width: number): string[] {
   return [...head, ...foldLines(body, FOLD_SPEC.file.head, FOLD_SPEC.file.tail, color, item.expanded)];
 }
 
+/** 单行超过此字符数或词级编辑距离超过上限时不做行内高亮，避免超长压缩行耗时/花屏。 */
+const INTRALINE_MAX_CHARS = 500;
+const INTRALINE_MAX_EDIT_LENGTH = 80;
+
+interface ParsedDiffRow {
+  raw: string;
+  parsed: DiffBodyLine | undefined;
+  prefix: string;
+  text: string;
+}
+
+/**
+ * 计算一对旧/新行的词级高亮片段。
+ *
+ * 如果两行几乎没有公共非空词（整行重写），或编辑距离超限，返回 `undefined`，
+ * 由调用方退回整行普通前景色，避免整行铺满高亮底色反成噪声。
+ */
+function renderIntralinePair(
+  oldText: string,
+  newText: string,
+): { removed: string; added: string } | undefined {
+  if (
+    oldText.length === 0 ||
+    newText.length === 0 ||
+    oldText.length > INTRALINE_MAX_CHARS ||
+    newText.length > INTRALINE_MAX_CHARS
+  ) {
+    return undefined;
+  }
+
+  const changes = Bun.diff.words(oldText, newText, {
+    maxEditLength: INTRALINE_MAX_EDIT_LENGTH,
+  });
+  if (changes === undefined) return undefined;
+
+  let hasKeptWord = false;
+  let hasChanged = false;
+  for (let i = 0; i < changes.length; i += 1) {
+    const part = changes[i]!;
+    if (part.added || part.removed) {
+      hasChanged = true;
+    } else if (part.value.trim().length > 0) {
+      hasKeptWord = true;
+    }
+  }
+  if (!hasKeptWord || !hasChanged) return undefined;
+
+  const removeFg = fg(COLOR.diffRemove);
+  const removeBg = bg(COLOR.diffRemoveBg);
+  const addFg = fg(COLOR.diffAdd);
+  const addBg = bg(COLOR.diffAddBg);
+
+  let removed = "";
+  let added = "";
+  for (let i = 0; i < changes.length; i += 1) {
+    const part = changes[i]!;
+    if (part.removed) {
+      removed += `${removeBg}${removeFg}${part.value}${RESET}`;
+    } else if (part.added) {
+      added += `${addBg}${addFg}${part.value}${RESET}`;
+    } else {
+      removed += `${removeFg}${part.value}${RESET}`;
+      added += `${addFg}${part.value}${RESET}`;
+    }
+  }
+  return { removed, added };
+}
+
+function buildIntralineMap(rows: readonly ParsedDiffRow[]): Map<number, string> {
+  const highlights = new Map<number, string>();
+  let i = 0;
+  while (i < rows.length) {
+    if (rows[i]!.prefix !== "-") {
+      i += 1;
+      continue;
+    }
+    const minusStart = i;
+    while (i < rows.length && rows[i]!.prefix === "-") i += 1;
+    const minusCount = i - minusStart;
+
+    const plusStart = i;
+    while (i < rows.length && rows[i]!.prefix === "+") i += 1;
+    const plusCount = i - plusStart;
+
+    // 仅在相邻 `-` 块与 `+` 块行数相等时一一配对做词级 diff，避免跨行错配
+    if (plusCount === minusCount && minusCount > 0) {
+      for (let k = 0; k < minusCount; k += 1) {
+        const pair = renderIntralinePair(rows[minusStart + k]!.text, rows[plusStart + k]!.text);
+        if (pair !== undefined) {
+          highlights.set(minusStart + k, pair.removed);
+          highlights.set(plusStart + k, pair.added);
+        }
+      }
+    }
+  }
+  return highlights;
+}
+
 /** write_file / edit_file：按 diff 语义着色，头部紧跟 +N -M。 */
 export function renderDiffTool(item: ToolItem, width: number): string[] {
   const progress = item.done ? undefined : item.fileProgress;
@@ -499,16 +597,23 @@ export function renderDiffTool(item: ToolItem, width: number): string[] {
   // 也不能把正文挤到只剩几个字 —— 文本里带着行号，渲染时按宽度取舍即可。
   const showGutter = width >= DIFF_GUTTER_MIN_WIDTH;
 
-  const colored = rest.map((line) => {
+  const rows: ParsedDiffRow[] = rest.map((line) => {
     const parsed = parseDiffLine(line);
     const prefix = parsed?.kind ?? line[0] ?? " ";
     let text = parsed?.text ?? line.slice(1);
-    // 行号列原样复用文本里已经对齐好的那两列（自己再算一遍就会和文本不一致）
-    const gutter =
-      showGutter && parsed?.gutter !== undefined ? `${DIM}  ${parsed.gutter}${RESET}` : "";
     // 省略标记行在文本里带着一列**空行号**（占位对齐用）。不画行号时那几列要一起
     // 丢掉，否则窄屏上它会比别的行多缩进一截。
     if (!showGutter) text = text.replace(/^ +(?=⋯)/, "");
+    return { raw: line, parsed, prefix, text };
+  });
+
+  const intraline = buildIntralineMap(rows);
+
+  const colored = rows.map((row, index) => {
+    const { raw: line, parsed, prefix, text } = row;
+    // 行号列原样复用文本里已经对齐好的那两列（自己再算一遍就会和文本不一致）
+    const gutter =
+      showGutter && parsed?.gutter !== undefined ? `${DIM}  ${parsed.gutter}${RESET}` : "";
 
     // hunk 头（`@@ -3,7 +3,8 @@`）：自带语义，不参与 +/- 着色，也不带行号列
     if (parsed === undefined && line.startsWith("@@")) {
@@ -516,12 +621,14 @@ export function renderDiffTool(item: ToolItem, width: number): string[] {
     }
 
     // 标记列（`  +` / `  -` 共 3 格）铺底色，做成一条能一眼扫到的色带；
-    // 正文仍用降过饱和的前景色 —— 语义与颜色都不丢。
+    // 正文默认用降过饱和的前景色，成对改动行中发生变化的词额外铺底色突出。
     if (prefix === "+") {
-      return `${gutter}${bg(COLOR.diffAddBg)}${fg(COLOR.diffAdd)}  +${RESET}${fg(COLOR.diffAdd)}${text}${RESET}`;
+      const body = intraline.get(index) ?? `${fg(COLOR.diffAdd)}${text}${RESET}`;
+      return `${gutter}${bg(COLOR.diffAddBg)}${fg(COLOR.diffAdd)}  +${RESET}${body}`;
     }
     if (prefix === "-") {
-      return `${gutter}${bg(COLOR.diffRemoveBg)}${fg(COLOR.diffRemove)}  -${RESET}${fg(COLOR.diffRemove)}${text}${RESET}`;
+      const body = intraline.get(index) ?? `${fg(COLOR.diffRemove)}${text}${RESET}`;
+      return `${gutter}${bg(COLOR.diffRemoveBg)}${fg(COLOR.diffRemove)}  -${RESET}${body}`;
     }
     return `${gutter}${DIM}  ${parsed === undefined ? line : `${prefix}${text}`}${RESET}`;
   });

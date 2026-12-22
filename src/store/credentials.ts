@@ -1,12 +1,13 @@
 /**
  * API key 凭据存储。
  *
- * 优先使用系统 keychain：
- *   - Linux: secret-tool (libsecret)
- *   - macOS: security
+ * 优先通过 `Bun.secrets` 直连操作系统原生安全存储：
+ *   - macOS: Keychain
+ *   - Windows: Credential Manager（`persist: "local"`，仅本机可见）
+ *   - Linux: libsecret（GNOME Keyring / KDE Wallet）
  *
- * 命令不可用或调用失败时降级到进程内 memory store；绝不把 API key
- * 写进 SQLite 或项目文件。
+ * 原生凭据存储不可用或调用失败（如无桌面的 headless Linux）时降级到进程内
+ * memory store；绝不把 API key 写进 SQLite 或项目文件。
  */
 
 export type CredentialStoreKind = "keychain" | "memory";
@@ -18,40 +19,22 @@ export interface CredentialStore {
   delete(sessionId: string, providerId: string): Promise<void>;
 }
 
-const SERVICE = "bugent";
+export const CREDENTIAL_SERVICE = "bugent";
 
 function account(sessionId: string, providerId: string): string {
   return `${sessionId}:${providerId}`;
 }
 
-interface CommandResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}
-
-/** 注入点：测试用 mock 断言 argv（如 darwin delete 必须带 -a account）。 */
-export type CredentialCommandRunner = (
-  argv: string[],
-  stdin?: string,
-) => Promise<CommandResult>;
-
-async function defaultRunCommand(argv: string[], stdin?: string): Promise<CommandResult> {
-  const proc = Bun.spawn(argv, {
-    stdin: stdin === undefined ? "ignore" : "pipe",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  if (stdin !== undefined && proc.stdin !== undefined) {
-    proc.stdin.write(stdin);
-    proc.stdin.end();
-  }
-  const [exitCode, stdout, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  return { exitCode, stdout, stderr };
+/** 注入点：与 `Bun.secrets` 同构，便于单测断言 service/name 维度。 */
+export interface SecretsBackend {
+  get(options: { service: string; name: string }): Promise<string | null>;
+  set(options: {
+    service: string;
+    name: string;
+    value: string;
+    persist?: "local" | "enterprise";
+  }): Promise<void>;
+  delete(options: { service: string; name: string }): Promise<boolean>;
 }
 
 export class MemoryCredentialStore implements CredentialStore {
@@ -74,23 +57,20 @@ export class MemoryCredentialStore implements CredentialStore {
 export class KeychainCredentialStore implements CredentialStore {
   readonly kind = "keychain" as const;
   #fallback = new MemoryCredentialStore();
-  #platform: "linux" | "darwin";
-  #runCommand: CredentialCommandRunner;
+  #backend: SecretsBackend;
 
-  constructor(platform: "linux" | "darwin", runCommand: CredentialCommandRunner = defaultRunCommand) {
-    this.#platform = platform;
-    this.#runCommand = runCommand;
+  constructor(backend: SecretsBackend = Bun.secrets) {
+    this.#backend = backend;
   }
 
   async get(sessionId: string, providerId: string): Promise<string | undefined> {
     try {
-      const key = account(sessionId, providerId);
-      const result =
-        this.#platform === "linux"
-          ? await this.#runCommand(["secret-tool", "lookup", "service", SERVICE, "account", key])
-          : await this.#runCommand(["security", "find-generic-password", "-s", SERVICE, "-a", key, "-w"]);
-      if (result.exitCode === 0 && result.stdout.trim().length > 0) {
-        return result.stdout.replace(/\r?\n$/, "");
+      const value = await this.#backend.get({
+        service: CREDENTIAL_SERVICE,
+        name: account(sessionId, providerId),
+      });
+      if (value !== null && value.length > 0) {
+        return value;
       }
     } catch {
       // fall through to memory
@@ -100,25 +80,15 @@ export class KeychainCredentialStore implements CredentialStore {
 
   async set(sessionId: string, providerId: string, secret: string): Promise<void> {
     try {
-      const key = account(sessionId, providerId);
-      const result =
-        this.#platform === "linux"
-          ? await this.#runCommand(
-              ["secret-tool", "store", "--label", SERVICE, "service", SERVICE, "account", key],
-              secret,
-            )
-          : await this.#runCommand([
-              "security",
-              "add-generic-password",
-              "-U",
-              "-s",
-              SERVICE,
-              "-a",
-              key,
-              "-w",
-              secret,
-            ]);
-      if (result.exitCode === 0) return;
+      await this.#backend.set({
+        service: CREDENTIAL_SERVICE,
+        name: account(sessionId, providerId),
+        value: secret,
+        persist: "local",
+      });
+      // 原生存储成功后清掉旧的降级缓存，避免后续原生删除后读到陈旧内存值。
+      await this.#fallback.delete(sessionId, providerId);
+      return;
     } catch {
       // fall through to memory
     }
@@ -127,10 +97,10 @@ export class KeychainCredentialStore implements CredentialStore {
 
   async delete(sessionId: string, providerId: string): Promise<void> {
     try {
-      const key = account(sessionId, providerId);
-      await (this.#platform === "linux"
-        ? this.#runCommand(["secret-tool", "clear", "service", SERVICE, "account", key])
-        : this.#runCommand(["security", "delete-generic-password", "-s", SERVICE, "-a", key]));
+      await this.#backend.delete({
+        service: CREDENTIAL_SERVICE,
+        name: account(sessionId, providerId),
+      });
     } catch {
       // ignore: delete is best-effort
     }
@@ -139,11 +109,5 @@ export class KeychainCredentialStore implements CredentialStore {
 }
 
 export function createCredentialStore(): CredentialStore {
-  if (process.platform === "linux" && Bun.which("secret-tool") !== null) {
-    return new KeychainCredentialStore("linux");
-  }
-  if (process.platform === "darwin" && Bun.which("security") !== null) {
-    return new KeychainCredentialStore("darwin");
-  }
-  return new MemoryCredentialStore();
+  return new KeychainCredentialStore();
 }
